@@ -3,7 +3,7 @@
 //
 // Extracted from index.ts so tests can import without activating the extension.
 
-import type { AssistantMessage, AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
+import type { AssistantMessage, AssistantMessageEventStream, Model, SimpleStreamOptions } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 import type { McpResult } from "./extract-tool-results.js";
 import type { PromptStream } from "./prompt-stream.js";
 import type { Query, SDKMessage, SDKRateLimitInfo } from "@anthropic-ai/claude-agent-sdk";
@@ -39,6 +39,8 @@ export class QueryContext {
 	retire: (() => void) | undefined;
 	/** The session file this query resumed, whose tool rounds a rollback can keep. */
 	mirrorSessionId: string | undefined;
+	/** The SDK's id of the message that ended the latest request which got a reply. */
+	requestUuid?: string;
 	/** Only visible assistant records survive as fork targets when Claude Code loads the mirror. */
 	lastAssistantUuid?: string;
 	currentPiStream: AssistantMessageEventStream | null = null;
@@ -46,7 +48,6 @@ export class QueryContext {
 	private onRetry?: RequestObservers["onProviderRetry"];
 	history: readonly string[] = [];
 	toolAssistant?: string;
-	lastRequestMessage?: Context["messages"][number];
 	pendingToolCalls = new Map<string, PendingToolCall>();
 	pendingResults = new Map<string, McpResult>();
 	turnToolCallIds: string[] = [];

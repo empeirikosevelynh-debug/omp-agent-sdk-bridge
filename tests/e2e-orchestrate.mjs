@@ -47,6 +47,14 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 		assert.ok(!systemText(run.main[0]).includes("⁂ Role"), "the main agent has no subagent block");
 	});
 
+	test("a long stretch of silent work gets no text that OMP didn't write", { todo: "Claude Code asks Claude to keep the user updated, which OMP's notice forbids" }, async (t) => {
+		const steps = Array.from({ length: 7 }, (_, i) => bash(`echo step ${i}`));
+		const run = await runOmp(t, { prompt, plan: { first: steps, tasks: [{ name: "Alpha" }] } });
+		completed(run);
+		const sinceThePrompt = parts(run.main[steps.length]).slice(parts(run.main[0]).length);
+		assert.deepEqual(sinceThePrompt.filter((part) => part.type === "text"), []);
+	});
+
 	test("a result or question that arrives mid-turn is not presented as the user's message", { todo: "every mid-turn message goes in as the user's" }, async (t) => {
 		const run = await runOmp(t, { prompt, plan: { meanwhile: bash("sleep 3"), tasks: [{ name: "Alpha" }, { name: "Asker", ask: true, delay: 500 }] } });
 		completed(run);
@@ -71,7 +79,7 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 	test("the keyword works in a message typed while a turn is running", async (t) => {
 		const run = await runOmp(t, {
 			prompt: `${MAIN}: look around first`, typed: [{ on: "bash", text: "orchestrate BUILD-NOW" }],
-			plan: { first: bash("sleep 3"), trigger: "BUILD-NOW", tasks: [{ name: "Alpha" }] },
+			plan: { first: [bash("sleep 3")], trigger: "BUILD-NOW", tasks: [{ name: "Alpha" }] },
 		});
 		completed(run);
 		const text = conversation(run.main.find((request) => conversation(request).includes("BUILD-NOW")));

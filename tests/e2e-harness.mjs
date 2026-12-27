@@ -49,7 +49,7 @@ const call = (name, input) => ({ type: "tool_use", name: `mcp__custom-tools__${n
 /**
  * An orchestrator that dispatches `plan.tasks` in one `task` call, waits for every
  * result and says ORCHESTRATION-COMPLETE, and subagents that write one file each.
- * - plan.first: tool call the main agent makes before it dispatches
+ * - plan.first: tool calls the main agent makes before it dispatches, one per reply
  * - plan.meanwhile: tool call it makes once while subagents run, instead of waiting
  * - plan.second: tasks it dispatches once the busy ones are busy and the others have reported
  * - plan.followUp: with every result in, it sends each subagent another message and waits for the answers
@@ -76,7 +76,7 @@ export function orchestrator(plan) {
 		const calls = request.messages.flatMap((message) => blocksOf(message.content)).filter((block) => block.type === "tool_use");
 		const called = (tool) => calls.filter((block) => block.name.endsWith(`__${tool}`));
 		if (agent === "Main") {
-			if (plan.first && !calls.length) return { blocks: [plan.first] };
+			if (plan.first?.[calls.length]) return { blocks: [plan.first[calls.length]] };
 			if (!called("task").length) {
 				if (plan.trigger && !text.includes(plan.trigger)) return { blocks: [say("Nothing to orchestrate yet.")] };
 				return dispatch(plan.tasks);

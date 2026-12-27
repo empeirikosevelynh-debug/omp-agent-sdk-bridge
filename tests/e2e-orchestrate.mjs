@@ -102,7 +102,15 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 		completed(run);
 	});
 
-	test("a subagent that Anthropic won't serve from the plan fails at once, and nothing suggests a retry", { todo: "the refusal is taken for a plan limit that resets" }, async (t) => {
+	test("the conversation itself ends at once when Anthropic won't serve it from the plan", async (t) => {
+		// Without MAIN in its prompt, the stand-in takes the main agent for the refused Alpha.
+		const run = await runOmp(t, { prompt: "orchestrate SUBTASK-Alpha", config: "retry:\n  maxDelayMs: 0\n", plan: { tasks: [{ name: "Alpha", refused: true }] }, timeout: 20_000 });
+		assert.equal(run.code, 1, run.output);
+		assert.ok(run.output.includes(REFUSAL));
+		assert.doesNotMatch(run.output, /limit reached|retry/i);
+	});
+
+	test("a subagent that Anthropic won't serve from the plan fails at once, and nothing suggests a retry", async (t) => {
 		// Without a ceiling OMP sits out a usage limit, however long, and sends the request again.
 		const run = await runOmp(t, { prompt, config: "retry:\n  maxDelayMs: 0\n", plan: { tasks: [{ name: "Alpha", refused: true }, { name: "Beta" }] }, timeout: 20_000 });
 		completed(run);

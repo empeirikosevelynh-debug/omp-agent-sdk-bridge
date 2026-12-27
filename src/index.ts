@@ -33,7 +33,7 @@ import { isSideConversation, sideSnapshot, withoutSignedThinking } from "./side-
 import { messageFingerprint, historyMatches } from "./history-fingerprint.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
 import { QueryContext } from "./query-state.js";
-import { makePromptStream, userMessage } from "./prompt-stream.js";
+import { agentMessage, makePromptStream, userMessage } from "./prompt-stream.js";
 import { loadConfig, type Config, type ForwardSettings } from "./config.js";
 import { composeAppend, extractOmpPromptParts, isAgentPrompt } from "./omp-prompt.js";
 import { ensurePersonaStyle, type PersonaStyle } from "./persona-style.js";
@@ -479,7 +479,6 @@ function promptStart(messages: Context["messages"], replay: boolean): number {
 	return start;
 }
 
-/** Also collects steers interleaved with tool results, in the order OMP delivered them. */
 function promptBlocks(messages: Context["messages"], start: number): ContentBlockParam[] | null {
 	const blocks: ContentBlockParam[] = [];
 	for (let i = start; i < messages.length; i++) {
@@ -504,6 +503,37 @@ function promptBlocks(messages: Context["messages"], start: number): ContentBloc
 		}
 	}
 	return blocks.length ? blocks : null;
+}
+
+/** Consecutive mid-turn messages by the same author, sent to Claude Code as one message. */
+interface MidTurnMessage {
+	fromUser: boolean;
+	blocks: ContentBlockParam[];
+}
+
+/**
+ * OMP credits a subagent's result or question and its own reminders to the agent, and
+ * what it adds for the user, such as a keyword's notice, to the user. A parent's message
+ * to its running subagent (`parentIrc`) steers like the user's, so it counts as theirs.
+ */
+function isFromUser(message: Extract<Context["messages"][number], { role: "user" | "developer" }>): boolean {
+	return message.role === "developer" ? message.attribution === "user"
+		: message.attribution !== "agent" || message.parentIrc !== undefined;
+}
+
+/** What arrived with the tool results, after or between them, in the order OMP delivered it. */
+function midTurnMessages(messages: Context["messages"], start: number): MidTurnMessage[] {
+	const parts: MidTurnMessage[] = [];
+	for (const message of messages.slice(start)) {
+		if (message.role !== "user" && message.role !== "developer") continue;
+		const blocks = promptBlocks([message], 0);
+		if (!blocks) continue;
+		const fromUser = isFromUser(message);
+		const last = parts.at(-1);
+		if (last?.fromUser === fromUser) last.blocks.push(...blocks);
+		else parts.push({ fromUser, blocks });
+	}
+	return parts;
 }
 
 function newAssistantOutput(model: Model<any>, text: string, stopReason: AssistantMessage["stopReason"], errorMessage?: string): AssistantMessage {
@@ -1929,7 +1959,16 @@ async function consumeQuery(
 	let capturedSessionId: string | undefined;
 	let completed = false;
 	let exhausted = false;
+	let turnOver = false;
 	const memory = queryCtx.memory;
+	// Claude Code needn't echo what the user didn't write, but a reply shows what was read:
+	// within a turn, everything written before the tool results it follows. The first reply
+	// of a turn has read the messages it names, and any others wait for a turn of their own.
+	const replyStarted = (named: readonly string[] | undefined) => {
+		if (turnOver && named) for (const uuid of named) queryCtx.unreadAgentUuids.delete(uuid);
+		else queryCtx.unreadAgentUuids.clear();
+		turnOver = false;
+	};
 
 	for await (const message of sdkQuery) {
 		if (wasAborted() || queryCtx.extraUsageBlocked) break;
@@ -1938,7 +1977,10 @@ async function consumeQuery(
 			if (message.parent_tool_use_id) continue;
 			queryCtx.reportProgress(message, model);
 			meter.event(message.event);
-			if (message.event.type === "message_start") completed = false;
+			if (message.event.type === "message_start") {
+				completed = false;
+				replyStarted(message.user_message_uuids);
+			}
 		}
 
 		// Handled whether or not an OMP stream is open: after a tool call the stream is
@@ -1984,9 +2026,11 @@ async function consumeQuery(
 				break;
 			}
 			if (message.stop_reason != null && queryCtx.currentPiStream && queryCtx.turnOutput) setTurnStop(queryCtx, message.stop_reason);
-			// A result ends a turn, not necessarily the query: a queued steer or a
-			// later prompt in a nonpersistent conversation still needs open input.
-			const moreInput = queryCtx.pendingSteerUuids.size > 0 ||
+			// A result ends a turn, not necessarily the query: a queued steer, a subagent's
+			// message or a later prompt in a nonpersistent conversation still needs open input.
+			turnOver = true;
+			for (const uuid of message.user_message_uuids ?? []) queryCtx.unreadAgentUuids.delete(uuid);
+			const moreInput = queryCtx.pendingSteerUuids.size > 0 || queryCtx.unreadAgentUuids.size > 0 ||
 				(message.subtype === "success" && (message.queued_turn_count ?? 0) > 0);
 			if (isErrorResult(message) || (!moreInput && !memory)) queryCtx.promptStream?.end();
 			if (isErrorResult(message)) {
@@ -1998,6 +2042,7 @@ async function consumeQuery(
 			queryCtx.rateLimitStop = undefined;
 		}
 		if (message.type === "assistant" && !message.parent_tool_use_id) {
+			if (!queryCtx.streamedResponse) replyStarted(message.user_message_uuids);
 			queryCtx.lastAssistantUuid = message.message.content.some(block =>
 				block.type === "tool_use" || (block.type === "text" && block.text.trim())) ? message.uuid : undefined;
 		}
@@ -2015,6 +2060,9 @@ async function consumeQuery(
 				const reason = queryCtx.turnOutput.stopReason;
 				if (reason === "length") {
 					queryCtx.turnOutput.content = queryCtx.turnOutput.content.filter((block) => block.type !== "toolCall");
+				} else if (reason === "toolUse" && !queryCtx.turnSawToolCall && !completed) {
+					// A user's hook ended the turn once its tools had run, and what waits starts the next one.
+					queryCtx.turnOutput.stopReason = "stop";
 				} else if (reason === "toolUse" || queryCtx.turnSawToolCall) {
 					throw new Error("Claude Code ended before returning a complete tool batch; no tools were run.");
 				}
@@ -2100,12 +2148,12 @@ function effortDispatch(c: QueryContext, thinking: ThinkingPlan, key: string, di
 }
 
 /**
- * Deliver OMP's tool results to the waiting MCP handlers, writing any steer into
- * Claude Code's input first. The order is mandatory: the steer and the tool
- * results reach Claude Code over the same stdin, so the steer must be written
- * before any handler resolves or it misses this tool boundary.
+ * Deliver OMP's tool results to the waiting MCP handlers, writing the messages that
+ * came with them into Claude Code's input first. The order is mandatory: both reach
+ * Claude Code over the same stdin, so a message must be written before any handler
+ * resolves or it misses this tool boundary.
  */
-async function deliverToolResults(c: QueryContext, results: McpResult[], steer: ContentBlockParam[] | null, dispatch?: NotifyDispatch): Promise<void> {
+async function deliverToolResults(c: QueryContext, results: McpResult[], midTurn: MidTurnMessage[], dispatch?: NotifyDispatch): Promise<void> {
 	// After a large cache write, the request these results trigger must not outrun it (cache-settle.ts).
 	const hold = c.cacheReadableAt - Date.now();
 	if (hold > 0) {
@@ -2123,21 +2171,27 @@ async function deliverToolResults(c: QueryContext, results: McpResult[], steer: 
 		await dispatch();
 		if (c.aborted || c.extraUsageBlocked || c.activeQuery !== active) return;
 	}
-	if (steer) {
+	for (let i = 0; i < midTurn.length; i++) {
+		const { fromUser, blocks } = midTurn[i];
 		let delivered = false;
 		if (c.promptStream) {
 			const uuid = randomUUID();
-			c.pendingSteerUuids.add(uuid);
+			const pending = fromUser ? c.pendingSteerUuids : c.unreadAgentUuids;
+			pending.add(uuid);
 			try {
-				await c.promptStream.push({ ...userMessage(steer, "next"), uuid });
+				await c.promptStream.push({ ...(fromUser ? userMessage : agentMessage)(blocks, "next"), uuid });
 				delivered = true;
-				debug(`provider: wrote ${steer.length} steer block(s) before tool result`);
+				debug(`provider: wrote ${blocks.length} ${fromUser ? "steer" : "agent"} block(s) before tool result`);
 			} catch (error) {
-				c.pendingSteerUuids.delete(uuid);
-				debug("provider: steer push rejected; replaying after the query instead");
+				pending.delete(uuid);
+				debug("provider: mid-turn push rejected; replaying after the query instead");
 			}
 		}
-		if (!delivered) c.deferredUserMessages.push(steer);
+		if (!delivered) {
+			// A closed input takes nothing more, so the rest is replayed along with this, in one prompt.
+			c.deferredUserMessages.push(midTurn.slice(i).flatMap((part) => part.blocks));
+			break;
+		}
 	}
 	for (const result of results) {
 		const id = result.toolCallId;
@@ -2329,16 +2383,16 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		resultCtx.deliveredToolIds = resultCtx.turnToolCallIds;
 		resultCtx.setSignal?.(options?.signal);
 		debug(`provider: tool results, ${allResults.length} results, ${resultCtx.pendingToolCalls.size} waiting handlers, ctx.msgs=${context.messages.length}`);
-		// A message the user sent while the tool ran (OMP appends it after or between tool
-		// results). It is written into Claude Code's open input *before* the tool
-		// results are released, so Claude Code takes it in at this tool boundary and
-		// answers it mid-turn, as a native agent would. Without this, Claude only saw
-		// e.g. "Wait interrupted by message." and went back to waiting.
-		const steer = promptBlocks(context.messages, resultStopIdx + 1);
+		// Messages that came in while the tool ran, from the user or a subagent (OMP appends
+		// them after or between tool results). They are written into Claude Code's open input
+		// *before* the tool results are released, so Claude Code takes them in at this tool
+		// boundary and answers them mid-turn, as a native agent would. Without this, Claude
+		// only saw e.g. "Wait interrupted by message." and went back to waiting.
+		const midTurn = midTurnMessages(context.messages, resultStopIdx + 1);
 		const dispatchEpoch = owner.epoch;
 		const retire = resultCtx.retire;
 		const beforeResults = effortDispatch(resultCtx, thinking, planFingerprint.thinking, dispatch);
-		void deliverToolResults(resultCtx, allResults, steer, beforeResults).catch((error) => {
+		void deliverToolResults(resultCtx, allResults, midTurn, beforeResults).catch((error) => {
 			if (!resultCtx.activeQuery) return;
 			const sessionEnded = owner.closed || owner.epoch !== dispatchEpoch;
 			const aborted = sessionEnded || resultCtx.aborted || Boolean(options?.signal?.aborted);
@@ -2641,6 +2695,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		queryCtx.setSignal = undefined;
 		queryCtx.promptStream = null;
 		queryCtx.pendingSteerUuids.clear();
+		queryCtx.unreadAgentUuids.clear();
 		if (persistent && mirrorId && !retired && ephemeral) {
 			if (slot.s?.sessionId === mirrorId) slot.s = null;
 			removeMirror(mirrorId, cwd);
@@ -2655,6 +2710,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		abortCtx.aborted = true;
 		promptStream.fail(new Error("Operation aborted"));
 		abortCtx.pendingSteerUuids.clear();
+		abortCtx.unreadAgentUuids.clear();
 		// Do not replay steers after cancellation.
 		abortCtx.deferredUserMessages = [];
 		for (const pending of abortCtx.pendingToolCalls.values()) { pending.resolve({ content: [{ type: "text", text: "Operation aborted" }] }); }

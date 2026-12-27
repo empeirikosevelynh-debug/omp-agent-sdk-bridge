@@ -57,7 +57,7 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 		assert.deepEqual(sinceThePrompt.filter((part) => part.type === "text"), []);
 	});
 
-	test("a result or question that arrives mid-turn is not presented as the user's message", { todo: "every mid-turn message goes in as the user's" }, async (t) => {
+	test("a result or question that arrives mid-turn is not presented as the user's message", async (t) => {
 		const run = await runOmp(t, { prompt, plan: { meanwhile: bash("sleep 3"), tasks: [{ name: "Alpha" }, { name: "Asker", ask: true, delay: 500 }] } });
 		completed(run);
 		for (const text of ["RESULT-Alpha", "QUESTION-FROM-Asker"]) {
@@ -67,7 +67,7 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 		}
 	});
 
-	test("the user's own mid-turn message stays theirs when a result arrives with it", { todo: "both are joined into one user message" }, async (t) => {
+	test("the user's own mid-turn message stays theirs when a result arrives with it", async (t) => {
 		const run = await runOmp(t, {
 			prompt, typed: [{ on: "Alpha done", text: "TYPED-MEANWHILE keep it short" }],
 			plan: { meanwhile: bash("sleep 5"), tasks: [{ name: "Alpha" }, { name: "Beta", delay: 4000 }] },

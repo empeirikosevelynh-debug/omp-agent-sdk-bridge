@@ -43,7 +43,7 @@ npm run test:contract    # against OMP's real prompt builder (bun)
 npm run test:e2e         # real OMP and Claude Code against a local stand-in for the API, no login (bun and git, about a minute)
 ```
 
-Please make sure these pass. CI runs all but the end-to-end tests on Linux and Windows for every pull request.
+Please make sure these pass. CI runs them on Linux and Windows for every pull request.
 
 ## Coding guidelines
 

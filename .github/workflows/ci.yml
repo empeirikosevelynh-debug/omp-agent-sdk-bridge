@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   build:
-    name: Typecheck, unit + OMP contract tests
+    name: Typecheck, unit, OMP contract + end-to-end tests
     strategy:
       fail-fast: false
       matrix:
@@ -45,3 +45,8 @@ jobs:
 
       - name: OMP contract tests
         run: npm run test:contract
+
+      # Real OMP and Claude Code against a local stand-in for the API, no login.
+      - name: End-to-end tests
+        run: npm run test:e2e
+        timeout-minutes: 10

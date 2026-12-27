@@ -15,8 +15,8 @@ bun install
 
 Requirements:
 - Node.js >= 20
-- npm, plus [Bun](https://bun.sh) for the OMP contract and live tests
-- An Oh My Pi install for end-to-end testing ([omp.sh](https://omp.sh))
+- npm, plus [Bun](https://bun.sh) for the OMP contract, end-to-end and live tests
+- An Oh My Pi install to try changes in a real session ([omp.sh](https://omp.sh))
 
 ## Developing against a live Oh My Pi
 
@@ -40,9 +40,10 @@ CLAUDE_BRIDGE_DEBUG=1 omp --list-models claude-bridge
 npm run typecheck
 npm test                 # unit tests
 npm run test:contract    # against OMP's real prompt builder (bun)
+npm run test:e2e         # real OMP and Claude Code against a local stand-in for the API, no login (bun and git, about a minute)
 ```
 
-Please make sure these pass. CI runs them on Linux and Windows for every pull request.
+Please make sure these pass. CI runs all but the end-to-end tests on Linux and Windows for every pull request.
 
 ## Coding guidelines
 

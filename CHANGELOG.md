@@ -6,6 +6,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- README section on OMP's `orchestrate` keyword: how to use it, how to keep its subagents on the bridge, and what a run costs you.
+
+### Changed
+- Claude Code no longer adds notes of its own to OMP conversations: task list nudges, changed files, and a reminder to keep you updated that contradicts OMP's `orchestrate` instructions. Set `CLAUDE_CODE_DISABLE_ATTACHMENTS=0` to keep them. They stay in AskClaude and with `provider.strictMcpConfig: false`.
+- The README's terms section quotes Anthropic's pages exactly, adds the one on third-party tools, and marks the project's own cautions as such.
+
+### Fixed
+- Claude reads OMP's tool descriptions in full. Claude Code cut them at 4,096 characters, so Claude could miss some of the agents that the `task` tool lists.
+- Give subagents the instructions OMP wrote for them: their role, the shared context, how to reach other agents and how to finish.
+- Stop presenting a subagent's result or question as your message when it arrives while Claude is working.
+- Keep the main conversation running when a subagent works in isolation, and keep every subagent's conversation when more than eight run at once.
+- When Anthropic won't serve a request from your plan because it comes from a third-party app, stop and show its message with what you can do, instead of suggesting a retry after the reset.
+- Don't cut off a tool call that runs longer than two minutes, such as a `wait` for subagents, when `CLAUDE_AUTO_BACKGROUND_TASKS` is on.
+- When an error cuts a reply off inside its first tool call, let OMP retry it as it does on its built-in providers. Claude Code asked again on its own, and the bridge ended the turn.
+
 ## [1.2.0] - 2026-12-23
 
 ### Changed

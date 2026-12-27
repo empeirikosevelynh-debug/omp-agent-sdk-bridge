@@ -1,10 +1,23 @@
 // Two offline OMP processes, the same provider key/project/Claude config, and a
 // writer that keeps its old mirror open while the successor builds its history.
+// Then a disk that is full for one turn.
 import assert from "node:assert/strict";
-import { appendFileSync, closeSync, openSync, readFileSync, statSync } from "node:fs";
+import * as fs from "node:fs";
 import { join } from "node:path";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
+import { mock } from "bun:test";
+
+const { appendFileSync, closeSync, openSync, readFileSync, statSync, writeFileSync } = fs;
+let diskFull = false;
+mock.module("fs", () => ({
+	...fs,
+	writeFileSync(path, data, options) {
+		if (!diskFull) return writeFileSync(path, data, options);
+		writeFileSync(path, data.slice(0, data.length / 2), options);
+		throw new Error("ENOSPC: no space left on device, write");
+	},
+}));
 
 const cwd = process.env.OCB_CONTRACT_DIR;
 if (!cwd) throw new Error("Run through tests/run-contract.mjs");
@@ -12,10 +25,12 @@ process.env.PI_CODING_AGENT_DIR = join(cwd, "bridge");
 process.env.CLAUDE_CONFIG_DIR = join(cwd, "bridge", "cc");
 const { __test } = await import("../src/index.ts");
 const { sessionPath } = await import("../src/session-extend.ts");
-const mirror = (text) => __test.syncSharedSession([
-	{ role: "user", content: text, timestamp: 1 },
-	{ role: "assistant", content: [{ type: "text", text: "answer" }], timestamp: 2 },
-], cwd, undefined, "claude-haiku-5-5", "shared-provider-session-key").sessionId;
+const turn = (question, answer = "answer") => [
+	{ role: "user", content: question, timestamp: 1 },
+	{ role: "assistant", content: [{ type: "text", text: answer }], timestamp: 2 },
+];
+const sync = (messages, key) => __test.syncSharedSession(messages, cwd, undefined, "claude-haiku-5-5", key).sessionId;
+const mirror = (text) => sync(turn(text), "shared-provider-session-key");
 if (process.argv[2] === "writer") {
 	const id = mirror("first writer's history");
 	const fd = openSync(sessionPath(id, cwd), "a");
@@ -52,4 +67,16 @@ if (process.argv[2] === "writer") {
 		await exit;
 	}
 	console.log("ok   a cold writer cannot replace another process's still-open Claude mirror");
+
+	const key = "full-disk";
+	const history = [1, 2, 3, 4, 5].flatMap((n) => turn(`question ${n}`, `answer ${n}`));
+	sync(history.slice(0, 8), key);
+	// The fifth turn failed at first, so its retry goes on from what the mirror held before it.
+	__test.getSharedSession(key).needsRebuild = true;
+	diskFull = true;
+	assert.throws(() => sync(history, key), /ENOSPC/);
+	diskFull = false;
+	const said = readFileSync(sessionPath(sync(history, key), cwd), "utf8").match(/(?:question|answer) \d/g);
+	assert.deepEqual(said, [1, 2, 3, 4, 5].flatMap((n) => [`question ${n}`, `answer ${n}`]));
+	console.log("ok   a mirror that a full disk cut off is written anew, so Claude misses nothing");
 }

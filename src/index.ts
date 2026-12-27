@@ -1348,6 +1348,8 @@ function extendCleanSession(
 		return { sessionId, path: "extend", resumeAt };
 	} catch (e) {
 		debug("extendCleanSession failed, falling back to a full rebuild");
+		// On a full disk, the rebuild fails too and leaves half a file. The next turn must not go on from that.
+		slot.s = { ...state, needsRebuild: true, completed: false, cleanBytes: undefined, cleanCursor: undefined };
 		return undefined;
 	}
 }

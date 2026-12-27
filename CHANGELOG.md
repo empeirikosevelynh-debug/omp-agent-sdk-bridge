@@ -31,6 +31,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Let Claude see in a side question which tool calls are still running, as on OMP's built-in providers.
 - After you press Esc or a turn fails, read the conversation from the prompt cache with your next message, and keep Claude's earlier thinking. Before, a conversation that was stopped in its first turn was written to the cache again as a whole, without that thinking.
 - Keep the conversation in the prompt cache between turns after you press Esc in the middle of a reply, too.
+- When a full disk cuts off the bridge's copy of a conversation, write it anew with your next message. Before, Claude could miss part of the conversation from then on.
 
 ## [1.2.0] - 2026-12-23
 

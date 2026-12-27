@@ -1455,6 +1455,8 @@ function resolveMcpTools(context: Context, excludeToolName: string | undefined, 
 	for (const tool of context.tools) {
 		if (tool.name === excludeToolName) continue;
 		const sdkName = `${MCP_TOOL_PREFIX}${mcpToolName(tool.name)}`;
+		// To Claude Code, `a.b` and `a_b` are one name. It would keep the first tool, and the SDK takes no second one.
+		if (customToolNameToPi.has(sdkName)) continue;
 		mcpTools.push(tool);
 		customToolNameToSdk.set(tool.name, sdkName);
 		customToolNameToSdk.set(tool.name.toLowerCase(), sdkName);

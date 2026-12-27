@@ -3434,7 +3434,7 @@ console.log("ok   a tool call runs once and unchanged under either of its names;
 	const binding = await bind();
 	binding.runtime.getActiveTools = () => ["read", "bash", "lsp", "AskClaude"];
 	const { runner, options } = await hostBinding(binding, SessionManager.inMemory(agentDir));
-	const tools = ["read", "bash", "my.tool"].map((name) => ({ ...context.tools[0], name }));
+	const tools = ["read", "bash", "my.tool", "my_tool"].map((name) => ({ ...context.tools[0], name }));
 	const answer = await run([success("listed")], { ...context, tools }, options);
 	assert.equal(answer.stopReason, "stop", answer.errorMessage);
 	const { toolAliases, mcpServers } = queries.at(-1).options;

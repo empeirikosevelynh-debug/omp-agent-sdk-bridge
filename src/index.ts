@@ -2111,7 +2111,7 @@ async function consumeQuery(
 	let completed = false;
 	let exhausted = false;
 	let turnOver = false;
-	let uncategorizedError = false;
+	let replyLost = false;
 	const memory = queryCtx.memory;
 	// Claude Code needn't echo what the user didn't write, but a reply shows what was read:
 	// within a turn, everything written before the tool results it follows. The first reply
@@ -2158,10 +2158,10 @@ async function consumeQuery(
 			exhausted = true;
 			continue;
 		}
-		if (message.type === "assistant" && !message.parent_tool_use_id) uncategorizedError = message.error === "unknown";
+		if (message.type === "assistant" && !message.parent_tool_use_id) replyLost = message.error === "unknown" || message.error === "server_error";
 		// Claude Code's own words about a reply that broke off or never came, not a new reply. If that ends the turn, the result says them again.
 		if (message.type === "assistant" && !message.parent_tool_use_id && message.error &&
-			(uncategorizedError || queryCtx.brokenBatch || (queryCtx.streamedResponse && !queryCtx.streamedStop))) {
+			(replyLost || queryCtx.brokenBatch || (queryCtx.streamedResponse && !queryCtx.streamedStop))) {
 			// It gave the reply up, yet waits for a call it has already started before it ends the turn. OMP never got
 			// that call, so the reply fails as a whole, as it does with OMP's own provider.
 			if (queryCtx.currentPiStream && queryCtx.turnOutput && queryCtx.turnBlocks.some((block, index) =>
@@ -2202,9 +2202,9 @@ async function consumeQuery(
 			if (isErrorResult(message) || (!moreInput && !memory)) queryCtx.promptStream?.end();
 			if (isErrorResult(message)) {
 				if (queryCtx.failedResponse !== "schema_enforcement_failed") {
-					// No category, and nothing that rules out another try: the reply broke off or never came. OMP asks again if the error says so.
+					// The reply broke off or never came, and nothing rules out another try. OMP asks again if the error says so.
 					const error = resultErrorText(message);
-					const damaged = uncategorizedError && message.subtype === "success" && message.terminal_reason === "api_error" &&
+					const damaged = replyLost && message.subtype === "success" && message.terminal_reason === "api_error" &&
 						(message.api_error_status ?? 500) >= 500 && !queryCtx.rateLimitStop && !needsUser(error);
 					queryCtx.resultError = `${damaged ? `${BROKEN_STREAM} message_${queryCtx.streamedResponse ? "stop" : "start"}: ` : ""}${error}`;
 				}

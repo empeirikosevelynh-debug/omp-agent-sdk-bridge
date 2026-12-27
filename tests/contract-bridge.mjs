@@ -219,33 +219,35 @@ console.log("ok   completed assistant + result fallback emits the answer once");
 	for (const ctx of [context, summaryContext]) {
 		assert.equal((await run([{ ...success("terminal cap"), stop_reason: "max_tokens" }], ctx)).stopReason, "length");
 	}
-	// Claude Code gave up on the cut-off reply above. OMP never repeats a reply whose text is already on the
-	// screen, and goes on from that text only when the error is worded like its own for a reply that broke off.
-	const gaveUp = await collect([...cut,
-		{ type: "assistant", message: { content: [{ type: "text", text: "API Error: Overloaded" }] }, error: "unknown" },
-		{ type: "result", subtype: "success", is_error: true, result: "API Error: Overloaded", api_error_status: 529, terminal_reason: "api_error" }]);
-	assert.equal(gaveUp.emitted, "old");
-	assert.equal(gaveUp.result.stopReason, "error");
-	assert.equal(gaveUp.result.errorMessage, "Anthropic stream envelope error: stream ended before message_stop: API Error: Overloaded");
-	// An uncategorized error with no HTTP status means the reply's own stream was empty or damaged. Claude Code's
-	// words about it must not look like a reply, or OMP wouldn't ask again.
-	const empty = await collect([
-		{ type: "assistant", message: { content: [{ type: "text", text: "API Error: Stream ended without receiving any events" }] }, error: "unknown" },
-		{ type: "result", subtype: "success", is_error: true, result: "API Error: Stream ended without receiving any events", api_error_status: null, terminal_reason: "api_error" }]);
-	assert.equal(empty.result.stopReason, "error");
-	assert.equal(empty.emitted, "");
-	assert.equal(empty.result.errorMessage, "Anthropic stream envelope error: stream ended before message_start: API Error: Stream ended without receiving any events");
+	/** Claude Code gives a reply up: it says why in a message of its own, and once more in the result. */
+	const givesUp = (error, why, status = null) => [
+		{ type: "assistant", message: { content: [{ type: "text", text: why }] }, error },
+		{ type: "result", subtype: "success", is_error: true, result: why, api_error_status: status, terminal_reason: "api_error" }];
+	const thought = [event({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } }),
+		event({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "plan" } }), close(0)];
+	// OMP never repeats a reply whose text is already on the screen, and goes on from that text only when the error is
+	// worded like its own for a reply that broke off. Claude Code's words must not look like a reply either, or OMP
+	// wouldn't ask again.
+	for (const [streamed, missing, ...failure] of [
+		[cut, "message_stop", "unknown", "API Error: Overloaded", 529],
+		[[], "message_start", "unknown", "API Error: Stream ended without receiving any events"],
+		[[start, ...thought], "message_stop", "server_error", "API Error: Connection lost before a response was produced. Try again."],
+		[[], "message_start", "server_error", "API Error: Repeated 529 Overloaded errors", 529],
+		// The main agent and its subagents share one login, and only one Claude Code at a time can renew it.
+		[[], "message_start", "server_error", "Failed to refresh OAuth token: another Claude Code process is refreshing it or exited mid-refresh."],
+	]) {
+		const { result, emitted } = await collect([...streamed, ...givesUp(...failure)]);
+		assert.equal(result.stopReason, "error");
+		assert.equal(emitted, streamed === cut ? "old" : "");
+		assert.equal(result.errorMessage, `Anthropic stream envelope error: stream ended before ${missing}: ${failure[1]}`);
+	}
 	// OMP goes on after any error worded like that, so a refusal is passed on as it is, even one in the middle of a reply.
 	const refusal = "API Error: Third-party apps now draw from your extra usage, not your plan limits.";
-	const refused = await collect([...cut,
-		{ type: "assistant", message: { content: [{ type: "text", text: refusal }] }, error: "unknown" },
-		{ type: "result", subtype: "success", is_error: true, result: refusal, api_error_status: null, terminal_reason: "api_error" }]);
+	const refused = await collect([...cut, ...givesUp("unknown", refusal)]);
 	assert.equal(refused.result.stopReason, "error");
 	assert.ok(refused.result.errorMessage.startsWith(`${refusal}\n\nAnthropic does not serve this request from the Claude plan`), refused.result.errorMessage);
-	const status401 = await collect([
-		{ type: "assistant", message: { content: [{ type: "text", text: "Failed to authenticate. API Error: 401 bad token" }] }, error: "authentication_failed" },
-		{ type: "result", subtype: "success", is_error: true, result: "Failed to authenticate. API Error: 401 bad token", api_error_status: 401, terminal_reason: "api_error" }]);
-	assert.equal(status401.result.errorMessage, "Failed to authenticate. API Error: 401 bad token", "a named failure is never relabeled");
+	const status401 = await collect(givesUp("authentication_failed", "Failed to authenticate. API Error: 401 bad token", 401));
+	assert.equal(status401.result.errorMessage, "Failed to authenticate. API Error: 401 bad token", "a failure that the user has to solve is never relabeled");
 }
 console.log("ok   SDK block interleaving, replacement replies, and truncation preserve the stream contract");
 

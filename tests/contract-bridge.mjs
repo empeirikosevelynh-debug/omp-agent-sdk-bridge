@@ -1600,13 +1600,15 @@ console.log("ok   restricted defaults and explicit full calls cannot enable perm
 	assert.equal(queries.length, count);
 }
 // When OMP cannot supply a session-local catalog, delegation must not offer
-// instruction reads or tell Claude it can use them. Other prompt sections survive.
+// instruction reads or tell Claude it can use them. A calling subagent's own
+// instructions stay with that subagent. Other prompt sections survive.
 for (const isolated of [false, true]) {
 	const delegationContext = {
 		...askContext,
 		getSystemPrompt: () => [
 			"You are omp's trusted coding assistant.\n\n⁂ Runtime\n# Skills & Rules\n- audit: session instruction fixture",
 			"<project-context>session project fixture</project-context>",
+			"⁂ Role\nsubagent instruction fixture",
 		],
 		sessionManager: { ...askContext.sessionManager, getBranch: () => [] },
 	};
@@ -1617,7 +1619,7 @@ for (const isolated of [false, true]) {
 	const options = queries.at(-1).options;
 	assert.equal(options.mcpServers, undefined);
 	assert.ok(!options.allowedTools.includes("mcp__custom-tools__read"));
-	assert.doesNotMatch(options.systemPrompt.append, /skill:\/\/|rule:\/\/|session instruction fixture/);
+	assert.doesNotMatch(options.systemPrompt.append, /skill:\/\/|rule:\/\/|session instruction fixture|subagent instruction fixture/);
 	assert.match(options.systemPrompt.append, /session project fixture/);
 }
 console.log("ok   AskClaude omits unscoped instruction reads in shared and isolated delegations");

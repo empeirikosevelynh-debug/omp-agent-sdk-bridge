@@ -2970,7 +2970,8 @@ async function promptAndWait(
 	const policy = askClaudeToolPolicy(mode);
 	// OMP does not expose the calling session's instruction catalog to extensions.
 	// Do not resolve its instruction URLs via the process-global catalog.
-	const append = composeAppend(extractOmpPromptParts(options.systemPrompt), {
+	// A calling subagent's own instructions are for that subagent, not for the Claude it asks.
+	const append = composeAppend({ ...extractOmpPromptParts(options.systemPrompt), subagent: undefined }, {
 		personality: false, ...options.forward, skills: false,
 	});
 	const thinking = planThinking(model ?? {}, { reasoning: options.thinking });

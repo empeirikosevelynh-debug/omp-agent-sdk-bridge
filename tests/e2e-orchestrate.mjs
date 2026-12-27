@@ -41,7 +41,7 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 		for (const agent of ["scout", "reviewer", "security-reviewer", "task", "sonic"]) assert.ok(description.includes(`- \`${agent}\``), agent);
 	});
 
-	test("a subagent gets its role, the shared context and its completion rules", { todo: "OMP's subagent block is not forwarded" }, async (t) => {
+	test("a subagent gets its role, the shared context and its completion rules", async (t) => {
 		const run = await runOmp(t, { prompt, plan: { tasks: [{ name: "Alpha" }, { name: "Beta" }] } });
 		completed(run);
 		const system = systemText(run.of("Alpha")[0]);

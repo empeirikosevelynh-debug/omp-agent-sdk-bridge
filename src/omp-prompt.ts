@@ -8,13 +8,16 @@
 //   - the <project-context> block (workstation, AGENTS.md / context files,
 //     workspace tree) and the user's append text (APPEND_SYSTEM.md, --append)
 //
+// A subagent also gets what OMP wrote for it: its role, the context and plan it
+// shares with its siblings, how to reach them, and how to finish.
+//
 // OMP's own harness instructions (role, tool policy, workflow) are left out:
 // they describe OMP's agent loop, and two competing frameworks in one prompt
 // make the model worse. User content is forwarded verbatim — no rewriting of
 // names or paths — so requests stay an honest description of what is running.
 //
-// Markers come from OMP's prompts/system/{system,project}-prompt.md;
-// tests/contract-omp.ts renders OMP's real builder and checks them.
+// Markers come from OMP's prompts/system/{system,project,subagent-system}-prompt.md;
+// tests/contract-omp.ts renders OMP's real builders and checks them.
 
 import { MCP_TOOL_PREFIX } from "./skills.js";
 
@@ -24,6 +27,8 @@ export interface OmpPromptParts {
 	skillsAndRules?: string;
 	projectContext?: string;
 	appendText?: string;
+	/** A subagent's own instructions. No setting turns them off: they are part of its assignment. */
+	subagent?: string;
 }
 
 export interface ProjectionOptions {
@@ -42,6 +47,7 @@ const PROJECT_START = "<project-context>";
 const PROJECT_END = "</project-context>";
 const CRITICAL_START = "<critical>";
 const CRITICAL_END = "</critical>";
+const SUBAGENT_ROLE = /^[§⁂] Role\n/;
 
 function projectBlock(blocks: readonly string[]): string | undefined {
 	for (let i = blocks.length - 1; i >= 0; i--) {
@@ -99,7 +105,7 @@ function sliceSection(text: string, start: string, ends: string[], skipTags?: re
 	return section.length > start.length ? section : undefined;
 }
 
-function splitProjectBlock(project: string): { projectContext: string; appendText?: string } {
+function splitProjectBlock(project: string): { projectContext: string; critical?: string; appendText?: string } {
 	// Real OMP prompts close <project-context> immediately before <critical>...</critical>
 	// and user append text. Repo files inside <project-context> can mention either tag, so
 	// anchor on the last </project-context> directly followed by <critical>.
@@ -113,7 +119,11 @@ function splitProjectBlock(project: string): { projectContext: string; appendTex
 		const criticalStart = tail.indexOf(CRITICAL_START);
 		const criticalEnd = criticalStart === -1 ? -1 : tail.indexOf(CRITICAL_END, criticalStart + CRITICAL_START.length);
 		const append = (criticalEnd === -1 ? tail : tail.slice(criticalEnd + CRITICAL_END.length)).trim();
-		return { projectContext: project.slice(0, matchedEnd), appendText: append || undefined };
+		return {
+			projectContext: project.slice(0, matchedEnd),
+			critical: criticalEnd === -1 ? undefined : tail.slice(criticalStart, criticalEnd + CRITICAL_END.length),
+			appendText: append || undefined,
+		};
 	}
 	const end = project.lastIndexOf(PROJECT_END) + PROJECT_END.length;
 	const tail = project.slice(end);
@@ -150,9 +160,16 @@ export function extractOmpPromptParts(systemPrompt: string[] | string | undefine
 		}
 	}
 	if (project) {
-		const { projectContext, appendText } = splitProjectBlock(project);
+		const { projectContext, critical, appendText } = splitProjectBlock(project);
 		parts.projectContext = projectContext;
 		if (appendText) parts.appendText = appendText;
+		// In a subagent's prompt the project block ends with <critical> rules written for subagents,
+		// and the subagent's own block follows it. A main conversation can have recalled memories
+		// or an extension's text in that place, which are not forwarded.
+		const own = blocks.slice(blocks.lastIndexOf(project) + 1);
+		if (own.some((block) => SUBAGENT_ROLE.test(block))) {
+			parts.subagent = [critical, ...own].filter(Boolean).join("\n\n");
+		}
 	}
 	return parts;
 }
@@ -172,6 +189,7 @@ export function composeAppend(parts: OmpPromptParts, opts: ProjectionOptions = {
 	}
 	if (opts.projectContext !== false && parts.projectContext) sections.push(parts.projectContext);
 	if (opts.appendText !== false && parts.appendText) sections.push(parts.appendText);
+	if (parts.subagent) sections.push(parts.subagent);
 	return sections.length ? sections.join("\n\n") : undefined;
 }
 

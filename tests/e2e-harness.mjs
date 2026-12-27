@@ -1,0 +1,211 @@
+// Runs the real OMP CLI with this bridge and the real Claude Code against a scripted
+// stand-in for the Messages API on localhost. No login, no usage: Claude Code gets a
+// dummy token and the local URL through its documented variables, and nothing from the
+// caller's environment. Tests read what reached the "model" from `requests`.
+
+import { spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const omp = join(root, "node_modules", "@oh-my-pi", "pi-coding-agent", "dist", "cli.js");
+
+const MODEL = "claude-bridge/claude-opus-5-6";
+/** Goes into every main prompt, so a request can be told apart from a subagent's. */
+export const MAIN = "MAIN-REQUEST";
+
+// --- Reading requests ---
+
+const blocksOf = (content) => typeof content === "string" ? [{ type: "text", text: content }] : content ?? [];
+const blockText = (block) => block.type === "text" ? block.text
+	: block.type === "tool_result" ? blocksOf(block.content).map(blockText).join("\n")
+	: block.type === "tool_use" ? JSON.stringify(block.input) : "";
+
+/** The conversation as { role, type, text }, one entry per content block, in order. */
+export const parts = (request) => request.messages.flatMap((message) =>
+	blocksOf(message.content).map((block) => ({ role: message.role, type: block.type, text: blockText(block) })));
+export const conversation = (request) => parts(request).map((part) => part.text).join("\n");
+export const systemText = (request) => blocksOf(request.system).map(blockText).join("\n");
+export const toolNamed = (request, name) => (request.tools ?? []).find((tool) => tool.name === `mcp__custom-tools__${name}`);
+
+/** "Main", a subagent's name, or undefined for side requests such as titles. */
+export function agentOf(request) {
+	const text = conversation(request);
+	return text.includes(MAIN) ? "Main" : text.match(/SUBTASK-(\w+)/)?.[1];
+}
+
+// --- The scripted model ---
+
+const say = (text) => ({ type: "text", text });
+const call = (name, input) => ({ type: "tool_use", name: `mcp__custom-tools__${name}`, input });
+
+/**
+ * An orchestrator that dispatches `plan.tasks` in one `task` call, waits for every
+ * result and says ORCHESTRATION-COMPLETE, and subagents that write one file each.
+ * - plan.first: tool call the main agent makes before it dispatches
+ * - plan.meanwhile: tool call it makes once while subagents run, instead of waiting
+ * - task.delay: milliseconds the subagent's first reply takes
+ * - task.ask: the subagent messages Main before it finishes
+ */
+export function orchestrator(plan) {
+	const result = (task) => `RESULT-${task.name}`;
+	return (request) => {
+		const agent = agentOf(request);
+		const text = conversation(request);
+		const calls = request.messages.flatMap((message) => blocksOf(message.content)).filter((block) => block.type === "tool_use");
+		const called = (tool) => calls.filter((block) => block.name.endsWith(`__${tool}`));
+		if (agent === "Main") {
+			if (plan.first && !calls.length) return { blocks: [plan.first] };
+			if (!called("task").length) {
+				if (plan.trigger && !text.includes(plan.trigger)) return { blocks: [say("Nothing to orchestrate yet.")] };
+				return { blocks: [call("task", {
+					context: "# Goal\nSHARED-CONTEXT for every subagent",
+					tasks: plan.tasks.map((task) => ({
+						name: task.name, agent: task.agent ?? "task", solutionSpace: "one fix",
+						...(task.isolated ? { isolated: true } : {}),
+						task: `# Target\n${task.name.toLowerCase()}.txt\n# Change\nSUBTASK-${task.name}\n# Acceptance\nfile exists; skip gates and formatters`,
+					})),
+				})] };
+			}
+			const heard = parts(request).filter((part) => part.type !== "tool_use").map((part) => part.text).join("\n");
+			if (plan.tasks.every((task) => heard.includes(result(task)))) return { blocks: [say("ORCHESTRATION-COMPLETE")] };
+			if (plan.meanwhile && !calls.some((block) => JSON.stringify(block.input) === JSON.stringify(plan.meanwhile.input))) return { blocks: [plan.meanwhile] };
+			return { blocks: [calls.length < 30 ? call("wait", {}) : say("GAVE-UP")] };
+		}
+		const task = plan.tasks.find((candidate) => candidate.name === agent);
+		if (!task) return { blocks: [say("medium")] };
+		if (toolNamed(request, "write") && !calls.length) {
+			return { delay: task.delay, blocks: [call("write", { path: `${task.name.toLowerCase()}.txt`, content: `made by ${task.name}\n` })] };
+		}
+		if (task.ask && called("write").length < 2) return { blocks: [call("write", { path: "agent://Main", content: `QUESTION-FROM-${task.name}` })] };
+		return { delay: calls.length ? 0 : task.delay, blocks: [say(result(task))] };
+	};
+}
+
+async function mockApi(decide) {
+	const requests = [];
+	const server = createServer(async (req, res) => {
+		const chunks = [];
+		for await (const chunk of req) chunks.push(chunk);
+		const json = (status, value) => {
+			res.writeHead(status, { "content-type": "application/json" });
+			res.end(req.method === "HEAD" ? undefined : JSON.stringify(value));
+		};
+		if (req.method !== "POST" || !req.url.startsWith("/v1/messages")) return json(req.method === "HEAD" ? 200 : 404, { type: "error", error: { type: "not_found_error", message: "mock" } });
+		if (req.url.includes("count_tokens")) return json(200, { input_tokens: 1000 });
+		const request = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+		const id = requests.push({ ...request, userAgent: req.headers["user-agent"] ?? "" });
+		const { delay = 0, blocks } = decide(request);
+		if (delay) await new Promise((resolve) => { setTimeout(resolve, delay); });
+		const content = blocks.map((block, i) => block.type === "tool_use" ? { ...block, id: `toolu_mock_${id}_${i}` } : block);
+		const stop = blocks.some((block) => block.type === "tool_use") ? "tool_use" : "end_turn";
+		const usage = { input_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 1 };
+		const message = { id: `msg_mock_${id}`, type: "message", role: "assistant", model: request.model, content: [], stop_reason: null, stop_sequence: null, usage };
+		if (!request.stream) return json(200, { ...message, content, stop_reason: stop });
+		res.writeHead(200, { "content-type": "text/event-stream", "request-id": `req_mock_${id}` });
+		const send = (event) => res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+		send({ type: "message_start", message });
+		content.forEach((block, index) => {
+			const tool = block.type === "tool_use";
+			send({ type: "content_block_start", index, content_block: tool ? { type: "tool_use", id: block.id, name: block.name, input: {} } : { type: "text", text: "" } });
+			send({ type: "content_block_delta", index, delta: tool ? { type: "input_json_delta", partial_json: JSON.stringify(block.input) } : { type: "text_delta", text: block.text } });
+			send({ type: "content_block_stop", index });
+		});
+		send({ type: "message_delta", delta: { stop_reason: stop, stop_sequence: null }, usage: { output_tokens: 20 } });
+		send({ type: "message_stop" });
+		res.end();
+	});
+	await new Promise((resolve) => { server.listen(0, "127.0.0.1", resolve); });
+	return { requests, url: `http://127.0.0.1:${server.address().port}`, close: () => { server.closeAllConnections(); server.close(); } };
+}
+
+// --- Running OMP ---
+
+/**
+ * Runs OMP once in a throwaway home and git project, and resolves when it exits.
+ * `prompt` is typed at the start. Each entry of `typed` ({ on, text }) is typed the way the
+ * terminal UI sends input during a turn, once `on` happened: a tool name (that tool started)
+ * or "<subagent> done".
+ * `config` is OMP's config.yml, `env` is added to the child's otherwise bare environment.
+ */
+export async function runOmp(t, { prompt, plan, typed = [], config = "", env = {}, timeout = 60_000 }) {
+	const home = mkdtempSync(join(tmpdir(), "ocb-e2e-"));
+	const api = await mockApi(orchestrator(plan));
+	t.after(() => { api.close(); rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 }); });
+	const project = join(home, "project");
+	const temp = join(home, "tmp");
+	for (const dir of [project, temp, join(home, ".omp", "agent")]) mkdirSync(dir, { recursive: true });
+	writeFileSync(join(home, ".omp", "agent", "config.yml"), config);
+	writeFileSync(join(project, "AGENTS.md"), "PROJECT-RULE: keep files short.\n");
+	const childEnv = {
+		...Object.fromEntries(["PATH", "Path", "SystemRoot", "ComSpec", "PATHEXT"].flatMap((name) => process.env[name] ? [[name, process.env[name]]] : [])),
+		HOME: home, USERPROFILE: home, TMPDIR: temp, TEMP: temp, TMP: temp, TERM: "dumb", NO_COLOR: "1",
+		NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost",
+		// Nothing may keep writing to the throwaway home once OMP has exited.
+		OMP_DAEMON_IDLE_GRACE_MS: "200", BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+		ANTHROPIC_AUTH_TOKEN: "local-mock-only", ANTHROPIC_BASE_URL: api.url, ...env,
+	};
+	const git = (...args) => run("git", ["-c", "user.name=e2e", "-c", "user.email=e2e@example.invalid", ...args], { cwd: project, env: childEnv, timeout: 10_000 });
+	await git("init", "-q");
+	await git("add", ".");
+	await git("commit", "-qm", "init");
+
+	const args = [omp, "--approval-mode", "yolo", "-e", join(root, "src", "index.ts"), "--model", MODEL];
+	const { code, output } = typed.length
+		? await run("bun", [...args, "--mode", "rpc"], { cwd: project, env: childEnv, timeout, drive: rpcDriver(prompt, typed) })
+		: await run("bun", [...args, "-p", prompt], { cwd: project, env: childEnv, timeout });
+	const of = (agent) => api.requests.filter((request) => agentOf(request) === agent);
+	return { code, output, project, requests: api.requests, main: of("Main"), of };
+}
+
+function run(command, args, { cwd, env, timeout, drive }) {
+	return new Promise((resolve, reject) => {
+		const child = spawn(command, args, { cwd, env, stdio: [drive ? "pipe" : "ignore", "pipe", "pipe"] });
+		let output = "";
+		const timer = setTimeout(() => { output += `\n[stopped after ${timeout} ms]`; child.kill("SIGKILL"); }, timeout);
+		child.stderr.on("data", (data) => { output += data; });
+		if (drive) drive(child, (line) => { output += line; });
+		else child.stdout.on("data", (data) => { output += data; });
+		child.on("error", reject);
+		child.on("close", (code) => { clearTimeout(timer); resolve({ code, output }); });
+	});
+}
+
+/** OMP's JSON-lines mode: type the prompt, then each follow-up, and close once the session settles. */
+function rpcDriver(prompt, typed) {
+	return (child, log) => {
+		const pending = [...typed];
+		const seen = new Set();
+		let closing;
+		const send = (command) => child.stdin.write(`${JSON.stringify(command)}\n`);
+		const happened = (name) => {
+			seen.add(name);
+			while (pending.length && seen.has(pending[0].on)) {
+				const { text } = pending.shift();
+				// Leaves OMP a moment to park the tool call or queue the result.
+				setTimeout(send, 300, { type: "prompt", message: text, streamingBehavior: "steer" });
+			}
+		};
+		createInterface({ input: child.stdout }).on("line", (line) => {
+			let event;
+			try { event = JSON.parse(line); } catch { return; }
+			if (event.type === "ready") {
+				send({ type: "set_subagent_subscription", level: "progress" });
+				send({ type: "prompt", message: prompt });
+			}
+			if (event.type === "tool_execution_start") happened(event.toolName);
+			if (event.type === "subagent_lifecycle" && event.payload.status !== "started") happened(`${event.payload.id} done`);
+			if (event.type === "agent_start") clearTimeout(closing);
+			// A background result can still start a turn just after this one settled.
+			if (event.type === "session_settled" && !pending.length) closing = setTimeout(() => child.stdin.end(), 1500);
+			if (event.type === "message_end" && event.message?.role === "assistant") {
+				for (const block of event.message.content ?? []) if (block.type === "text") log(`${block.text}\n`);
+				if (event.message.errorMessage) log(`ERROR ${event.message.errorMessage}\n`);
+			}
+		});
+	};
+}

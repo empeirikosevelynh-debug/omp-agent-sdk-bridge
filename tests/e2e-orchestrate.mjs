@@ -6,11 +6,13 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import { MAIN, REFUSAL, conversation, parts, runOmp, systemText, toolNamed } from "./e2e-harness.mjs";
+import { MAIN, REFUSAL, conversation, parts, runOmp, systemText, toolCalls, toolNamed } from "./e2e-harness.mjs";
 
 const NOTICE = "User message: orchestration request.";
 const prompt = `orchestrate ${MAIN}: build the files`;
-const bash = (command) => ({ type: "tool_use", name: "mcp__custom-tools__bash", input: { command } });
+const use = (name, input) => ({ type: "tool_use", name, input });
+const bash = (command) => use("mcp__custom-tools__bash", { command });
+const todo = use("todo", { op: "init", list: [{ phase: "Build", items: ["Write the files"] }] });
 const completed = (run) => {
 	assert.equal(run.code, 0, run.output);
 	assert.match(run.output, /ORCHESTRATION-COMPLETE/);
@@ -39,6 +41,29 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 		const { description } = toolNamed(run.main[0], "task");
 		assert.ok(!description.endsWith("[truncated]"), `cut at ${description.length} characters`);
 		for (const agent of ["scout", "reviewer", "security-reviewer", "task", "sonic"]) assert.ok(description.includes(`- \`${agent}\``), agent);
+	});
+
+	test("tools called by the short names that the notice uses run once, in subagents too", async (t) => {
+		const run = await runOmp(t, { prompt, plan: { shortNames: true, beside: [todo], tasks: [{ name: "Alpha" }, { name: "Beta" }] } });
+		completed(run);
+		for (const name of ["Alpha", "Beta"]) {
+			assert.equal(run.of(name).filter((request) => !toolCalls(request).length).length, 1, `${name} starts once`);
+			assert.deepEqual(toolCalls(run.of(name).at(-1)).map((call) => [call.name, call.failed]), [["write", false]]);
+		}
+		assert.deepEqual(toolCalls(run.main.at(-1)).filter((call) => call.failed), []);
+	});
+
+	test("each call in a reply gets its own result, whatever names Claude uses", async (t) => {
+		// OMP offers `lsp` as a command in `bash`, but takes a direct call as well.
+		const beside = [todo, use("no_such_tool", {}), use("lsp", { action: "status" })];
+		const run = await runOmp(t, { prompt, plan: { beside, tasks: [{ name: "Alpha" }] } });
+		completed(run);
+		const [list, unknown, lsp, task] = toolCalls(run.main.at(-1));
+		assert.match(list.result, /Write the files/);
+		assert.ok(unknown.failed);
+		assert.match(unknown.result, /no_such_tool/);
+		assert.match(lsp.result, /language server/i);
+		assert.match(task.result, /Alpha/);
 	});
 
 	test("a subagent gets its role, the shared context and its completion rules", async (t) => {
@@ -95,6 +120,18 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 		});
 		completed(run);
 		assert.ok(!run.main.some((request) => conversation(request).includes("This tool call was withdrawn")), "the call was withdrawn");
+	});
+
+	test("a failed command's long output arrives whole, also with a short time limit for MCP tools", async (t) => {
+		const run = await runOmp(t, {
+			prompt, env: { MCP_TOOL_TIMEOUT: "2000" },
+			plan: { first: [bash("sleep 3; for i in {1..300}; do printf '%0100d\\n' $i; done; exit 3")], tasks: [{ name: "Alpha" }] },
+		});
+		completed(run);
+		const [{ result }] = toolCalls(run.main.at(-1));
+		const output = Array.from({ length: 300 }, (_, i) => String(i + 1).padStart(100, "0")).join("\n");
+		assert.ok(result.includes(output), `${result.length} characters arrived`);
+		assert.match(result, /failed/);
 	});
 
 	test("isolated subagents leave the main conversation running", async (t) => {

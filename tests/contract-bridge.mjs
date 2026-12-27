@@ -573,6 +573,33 @@ console.log("ok   root intersections list both branches' required inputs and kee
 }
 console.log("ok   an immediate successor retains its own MCP tool-result routing");
 {
+	// Claude Code turns a long result into a preview and cuts a long error, on top of OMP's own limits.
+	const image = { type: "image", data: btoa("fixture image"), mimeType: "image/png" };
+	for (const [text, isError, note] of [["r".repeat(50_900), false], ["short error", true], ["e".repeat(50_900), true, "This tool call failed."]]) {
+		const options = { sessionId: `result-${text.length}-${isError}`, cwd: agentDir };
+		let received;
+		messages = async function* () {
+			yield toolRequest("toolu_long");
+			const server = queries.at(-1).options.mcpServers["custom-tools"];
+			assert.equal(server.timeout, 100_000_000, "a user's own MCP_TOOL_TIMEOUT must not end a call");
+			await withToolClient(server, async (client) => {
+				const { tools: [listed] } = await client.listTools();
+				assert.equal(listed._meta["anthropic/maxResultSizeChars"], 500_000);
+				received = await client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) });
+			});
+			yield success("result received");
+		};
+		const call = await registered.streamSimple(model, context, options).result();
+		const content = [{ type: "text", text }, image];
+		const continuation = { ...context, messages: [...context.messages, call, { ...toolResult("toolu_long"), content, isError }] };
+		const answer = await registered.streamSimple(model, continuation, options).result();
+		assert.equal(answer.content[0]?.text, "result received", answer.errorMessage);
+		assert.deepEqual(received.content, note ? [{ type: "text", text: note }, ...content] : content);
+		assert.equal(Boolean(received.isError), isError && !note);
+	}
+}
+console.log("ok   long results and errors reach Claude Code whole");
+{
 	const debug = readFileSync(debugPath, "utf8");
 	assert.match(debug, /provider: fresh query/);
 	assert.doesNotMatch(debug, /second query's tool result|fixture-private-stderr|prompt=test/);
@@ -2714,7 +2741,9 @@ console.log("ok   two loaded copies of the bridge keep serving each session from
 		mainThread.handle("stream", (...request) =>
 			toWireMirrorBatch({ changes: [{ kind: "register", config: provider }] }, registry).changes[0].config.streamOnMain(...request));
 		worker.handle("settle", () => {});
-		const session = await hostBinding(await bind(), manager);
+		const binding = await bind();
+		binding.runtime.getActiveTools = () => ["read", "bash", "lsp"];
+		const session = await hostBinding(binding, manager);
 		const streamSimple = proxyStreamSimple((...request) => worker.call("stream", ...request));
 		return {
 			...session,
@@ -2748,9 +2777,10 @@ console.log("ok   two loaded copies of the bridge keep serving each session from
 	assert.equal(queries.length, before, "an ended session sends nothing");
 	const revived = await hostInWorker(manager);
 	messages = [success("revived")];
-	const answer = await revived.send(history);
+	const answer = await revived.send({ ...history, tools: [...context.tools, { ...context.tools[0], name: "bash" }] });
 	assert.equal(answer.content[0]?.text, "revived", answer.errorMessage);
 	assert.ok(queries.at(-1).options.resume, "OMP can wake it again, with its history");
+	assert.equal(queries.at(-1).options.toolAliases.lsp, "mcp__custom-tools__bash", "the worker tells which tools OMP runs there");
 	messages = [overage, success("unexpected overage reply")];
 	assert.match((await revived.send(context)).errorMessage, /Extra Usage/);
 	await otherRound.finish();
@@ -3351,14 +3381,22 @@ console.log("ok   cancellation, replacement and session changes release parked a
 console.log("ok   OMP retries schema failures within its cap without repeating completed tools");
 
 {
+	// Claude Code runs a call by its MCP name or an alias, and refuses any other name without asking the bridge.
 	const { z } = await import("zod");
 	const args = { file_path: "legacy marker", path: "current marker" };
-	for (const frame of ["streamed MCP", "completed MCP", "native Read"]) {
-		const native = frame === "native Read";
-		const name = native ? "Read" : "mcp__custom-tools__read";
-		const id = "toolu_replacement_read";
-		const expected = native ? { path: args.file_path } : args;
-		const input = native ? { file_path: args.file_path } : args;
+	const refused = { type: "tool_use", id: "toolu_refused", name: "Read", input: { file_path: "refused marker" } };
+	for (const streamed of [true, false]) for (const name of ["mcp__custom-tools__read", "read"]) {
+		const label = `${name}, ${streamed ? "streamed" : "completed"}`;
+		const reply = function* (id, ...blocks) {
+			if (!streamed) return yield { type: "assistant", message: { id, content: blocks, stop_reason: "tool_use" } };
+			const frames = blocks.flatMap((block, index) => [
+				{ type: "content_block_start", index, content_block: { ...block, input: {} } },
+				{ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: JSON.stringify(block.input) } },
+				{ type: "content_block_stop", index },
+			]);
+			for (const event of [{ type: "message_start", message: { id } }, ...frames,
+				{ type: "message_delta", delta: { stop_reason: "tool_use" } }, { type: "message_stop" }]) yield { type: "stream_event", event };
+		};
 		const executed = [];
 		await withSessionTool({
 			name: "read",
@@ -3369,30 +3407,43 @@ console.log("ok   OMP retries schema failures within its cap without repeating c
 			},
 		}, async (session) => {
 			messages = async function* () {
-				if (frame === "streamed MCP") {
-					for (const event of [
-						{ type: "content_block_start", index: 0, content_block: { type: "tool_use", id, name, input: {} } },
-						{ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } },
-						{ type: "content_block_stop", index: 0 },
-						{ type: "message_delta", delta: { stop_reason: "tool_use" } },
-						{ type: "message_stop" },
-					]) yield { type: "stream_event", event };
-				} else yield { type: "assistant", message: { content: [{ type: "tool_use", id, name, input }] } };
+				yield* reply("msg_refused", refused);
+				yield* reply("msg_mixed", refused, { type: "tool_use", id: "toolu_replacement_read", name, input: args });
 				const { options } = queries.at(-1);
+				assert.equal(options.toolAliases[refused.name], undefined, "the user's own rules for a built-in tool must not reach OMP's");
+				const called = (options.toolAliases[name] ?? name).replace("mcp__custom-tools__", "");
 				const result = await withToolClient(options.mcpServers["custom-tools"], (client) =>
-					client.callTool({ name: "read", arguments: expected }, undefined, { signal: AbortSignal.timeout(2000) }));
-				assert.equal(result.content[0]?.text, "replacement read result");
+					client.callTool({ name: called, arguments: args }, undefined, { signal: AbortSignal.timeout(2000) }));
+				assert.equal(result.content[0]?.text, "replacement read result", label);
 				yield success("read completed");
 			};
 			await session.prompt("Run the inert read tool.");
-			assert.deepEqual(executed, [expected], frame);
-			const answer = session.messages.findLast((msg) => msg.role === "assistant");
+			assert.deepEqual(executed, [args], label);
+			const [calling, answer] = session.messages.filter((msg) => msg.role === "assistant");
+			assert.deepEqual(calling.content.map((block) => [block.type, block.name]), [["toolCall", "read"]], label);
 			assert.equal(answer.stopReason, "stop", answer.errorMessage);
 			assert.equal(answer.content[0]?.text, "read completed");
 		});
 	}
 }
-console.log("ok   MCP replacements keep distinct arguments and native Read still maps its alias");
+console.log("ok   a tool call runs once and unchanged under either of its names; one that Claude Code refuses never reaches OMP");
+{
+	const binding = await bind();
+	binding.runtime.getActiveTools = () => ["read", "bash", "lsp", "AskClaude"];
+	const { runner, options } = await hostBinding(binding, SessionManager.inMemory(agentDir));
+	const tools = ["read", "bash", "my.tool"].map((name) => ({ ...context.tools[0], name }));
+	const answer = await run([success("listed")], { ...context, tools }, options);
+	assert.equal(answer.stopReason, "stop", answer.errorMessage);
+	const { toolAliases, mcpServers } = queries.at(-1).options;
+	assert.deepEqual(toolAliases, {
+		read: "mcp__custom-tools__read", bash: "mcp__custom-tools__bash", "my.tool": "mcp__custom-tools__my_tool",
+		lsp: "mcp__custom-tools__bash", "mcp__custom-tools__lsp": "mcp__custom-tools__bash",
+	});
+	const { tools: listed } = await withToolClient(mcpServers["custom-tools"], (client) => client.listTools());
+	assert.deepEqual(listed.map((tool) => tool.name), ["read", "bash", "my_tool"]);
+	await runner.emit({ type: "session_shutdown" });
+}
+console.log("ok   Claude can call every tool that OMP runs, also those offered only as `bash` commands");
 
 {
 	// OMP 19.4+ stamps thinking.duration on both the provider's stream and its

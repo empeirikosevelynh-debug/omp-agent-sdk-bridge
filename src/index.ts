@@ -346,11 +346,13 @@ interface WarmRecipe {
  * The threads can run different versions of the bridge, so a change here needs a new name in the
  * hook's answer (`claudeBridgeSession`).
  */
-interface HostedSession { id: string; saved: boolean; ended: AbortSignal }
+interface HostedSession { id: string; saved: boolean; ended: AbortSignal; tools: string[] }
 
 const DEFAULT_SESSION_KEY = "default";
 class BridgeSession {
 	askClaudeToolName?: string;
+	/** The tools OMP runs for this session, including those it offers only as commands in `bash`. */
+	activeTools = (): string[] => this.hosted?.tools ?? [];
 	sessions = new Map<string, SessionState>();
 	warmRecipe?: WarmRecipe;
 	warmRevision = 0;
@@ -1404,43 +1406,13 @@ export const __test = {
 
 // --- Provider helpers: tool name mapping ---
 
-function mapToolName(name: string, customToolNameToPi?: Map<string, string>): string {
+/** AskClaude's names for the tools Claude Code runs itself. */
+function mapToolName(name: string): string {
 	const normalized = name.toLowerCase();
 	const builtin = SDK_TO_PI_TOOL_NAME[normalized];
 	if (builtin) return builtin;
-	if (customToolNameToPi) {
-		const mapped = customToolNameToPi.get(name) ?? customToolNameToPi.get(normalized);
-		if (mapped) return mapped;
-	}
 	if (normalized.startsWith(MCP_TOOL_PREFIX)) return name.slice(MCP_TOOL_PREFIX.length);
 	return name;
-}
-
-// Renames for Claude Code SDK param names that differ from pi's native names.
-// Keys not listed here pass through unchanged, so new pi params work automatically.
-const SDK_KEY_RENAMES: Record<string, Record<string, string>> = {
-	read:  { file_path: "path" },
-	write: { file_path: "path" },
-	edit:  { file_path: "path", old_string: "oldText", new_string: "newText", old_text: "oldText", new_text: "newText" },
-};
-const kSdkToolName = Symbol("sdkToolName");
-
-// Map native SDK keys only. Namespaced MCP calls already use the OMP tool schema.
-// OMP's prepareArguments handles any further structural transforms (e.g. edit).
-function mapToolArgs(
-	sdkToolName: string, args: Record<string, unknown> | undefined,
-): Record<string, unknown> {
-	const input = args ?? {};
-	const renames = SDK_KEY_RENAMES[sdkToolName.toLowerCase()];
-	if (!renames) return input;
-	const result: Record<string, unknown> = {};
-	for (const [key, value] of Object.entries(input)) {
-		const piKey = renames[key] ?? key;
-		if (!(piKey in result)) result[piKey] = value; // first alias wins
-	}
-	// No injected bash timeout: OMP 18's bash applies its own default, and a value
-	// written into the stored args made every rebuilt session miss the prompt cache.
-	return result;
 }
 
 // --- Provider helpers: tool resolution ---
@@ -1460,34 +1432,57 @@ function contextForToolResults(sessionKey: string, ids: ReadonlySet<string> | un
 	return undefined;
 }
 
-function resolveMcpTools(context: Context, excludeToolName?: string): {
+/** A tool's name on the bridge's MCP server. Claude Code would replace other characters itself, and calls come back under that name. */
+const mcpToolName = (name: string) => name.replace(/[^\w-]/g, "_");
+
+/**
+ * The tools OMP offers, and every name Claude Code accepts for them. OMP gets exactly the calls that use one of
+ * these names (`customToolNameToPi`), because Claude Code answers all others itself, with an error.
+ */
+function resolveMcpTools(context: Context, excludeToolName: string | undefined, activeTools: string[]): {
 	mcpTools: Tool[];
 	customToolNameToSdk: Map<string, string>;
 	customToolNameToPi: Map<string, string>;
+	toolAliases: Record<string, string>;
 } {
 	const mcpTools: Tool[] = [];
 	const customToolNameToSdk = new Map<string, string>();
 	const customToolNameToPi = new Map<string, string>();
+	const toolAliases: Record<string, string> = {};
 
-	if (!context.tools) return { mcpTools, customToolNameToSdk, customToolNameToPi };
+	if (!context.tools) return { mcpTools, customToolNameToSdk, customToolNameToPi, toolAliases };
 
 	for (const tool of context.tools) {
 		if (tool.name === excludeToolName) continue;
-		const sdkName = `${MCP_TOOL_PREFIX}${tool.name}`;
+		const sdkName = `${MCP_TOOL_PREFIX}${mcpToolName(tool.name)}`;
 		mcpTools.push(tool);
 		customToolNameToSdk.set(tool.name, sdkName);
 		customToolNameToSdk.set(tool.name.toLowerCase(), sdkName);
 		customToolNameToPi.set(sdkName, tool.name);
-		customToolNameToPi.set(sdkName.toLowerCase(), tool.name);
+		customToolNameToPi.set(tool.name, tool.name);
+		toolAliases[tool.name] = sdkName;
+	}
+	// OMP runs some tools, such as `lsp`, as commands in `bash`, and takes a direct call as well. A handler
+	// only returns what OMP answered, so the one of `bash` can do that for them.
+	const bash = customToolNameToSdk.get("bash");
+	for (const name of bash ? activeTools : []) {
+		if (name === excludeToolName) continue;
+		const sdkName = `${MCP_TOOL_PREFIX}${mcpToolName(name)}`;
+		customToolNameToSdk.set(name, sdkName);
+		for (const alias of [name, sdkName]) {
+			if (customToolNameToPi.has(alias)) continue;
+			customToolNameToPi.set(alias, name);
+			toolAliases[alias] = bash!;
+		}
 	}
 
-	return { mcpTools, customToolNameToSdk, customToolNameToPi };
+	return { mcpTools, customToolNameToSdk, customToolNameToPi, toolAliases };
 }
 
 // Creates an MCP server that bridges pi tools to the SDK. Each tool handler
 // blocks on a Promise until pi delivers the tool result via streamSimple.
 // Handlers are assigned toolCallIds from turnToolCallIds (populated when the SDK
-// emits tool_use blocks). Results are matched by ID, not position.
+// emits tool_use blocks that Claude Code will run). Results are matched by ID, not position.
 // Handlers close over the captured `queryCtx`, ensuring they operate on the
 // correct query's state while multiple queries run concurrently.
 const SIDE_TOOL_ERROR = "Tools are not available for this side request";
@@ -1498,11 +1493,30 @@ const denyToolHooks = {
 	})] }],
 };
 
+// OMP limits its own output and decides how long a tool may run. Claude Code's limits for MCP servers would come
+// on top (code.claude.com/docs/en/mcp#mcp-output-limits-and-warnings): a result over 50,000 characters is replaced
+// by a short preview, and a user's own MCP_TOOL_TIMEOUT ends a long `wait`. These are the highest documented size
+// and the documented default time, about 28 hours.
+const MAX_RESULT_CHARS = 500_000;
+const TOOL_TIMEOUT_MS = 100_000_000;
+
+/**
+ * Claude Code cuts the text of a failed call to about 10,000 characters and has no setting for that. The output of
+ * a failed build or test run is often longer, so it goes in as a result that says so.
+ */
+const MAX_ERROR_CHARS = 10_000;
+function wholeResult(result: McpResult): McpResult {
+	const chars = result.content.reduce((sum, block) => sum + (block.type === "text" ? block.text.length : 0), 0);
+	if (!result.isError || chars <= MAX_ERROR_CHARS) return result;
+	return { ...result, isError: false, content: [{ type: "text", text: "This tool call failed." }, ...result.content] };
+}
+
 function buildMcpServers(tools: Tool[], queryCtx: QueryContext): Record<string, McpSdkServerConfigWithInstance> | undefined {
 	if (!tools.length) return undefined;
 	const mcpTools = tools.map((tool) => ({
-		name: tool.name,
+		name: mcpToolName(tool.name),
 		description: tool.description,
+		_meta: { "anthropic/maxResultSizeChars": MAX_RESULT_CHARS },
 		// Project root intersections for Claude's tools/list; OMP still
 		// validates calls against the original schema.
 		inputSchema: jsonSchemaToZodSchema(tool.parameters && "allOf" in tool.parameters && Array.isArray(tool.parameters.allOf)
@@ -1526,7 +1540,7 @@ function buildMcpServers(tools: Tool[], queryCtx: QueryContext): Record<string, 
 			});
 		},
 	}));
-	const server = createSdkMcpServer({ name: MCP_SERVER_NAME, version: "1.0.0", tools: mcpTools });
+	const server = createSdkMcpServer({ name: MCP_SERVER_NAME, version: "1.0.0", tools: mcpTools, timeout: TOOL_TIMEOUT_MS });
 	return { [MCP_SERVER_NAME]: server };
 }
 
@@ -1800,7 +1814,6 @@ function clearOpenBlockIndices(c: QueryContext): void {
 		if (block.index !== undefined) delete block.index;
 		if (block.type === "toolCall") {
 			clearStreamingPartialJson(block);
-			delete block[kSdkToolName];
 		}
 	}
 }
@@ -1858,16 +1871,16 @@ function processStreamEvent(
 			// The start frame contains the whole opaque block; there is no UI delta.
 			c.turnBlocks.push({ type: "redactedThinking", data: event.content_block.data });
 		} else if (event.content_block?.type === "tool_use") {
+			const name = customToolNameToPi.get(event.content_block.name);
+			if (!name) return;
 			c.turnSawToolCall = true;
 			c.turnToolCallIds.push(event.content_block.id);
 			// The raw JSON rides on OMP's own symbol, as its native providers do: OMP's tool
 			// renderers read it to preview a call (a write's content) while it streams.
 			const toolBlock = {
-				type: "toolCall", id: event.content_block.id,
-				name: mapToolName(event.content_block.name, customToolNameToPi),
+				type: "toolCall", id: event.content_block.id, name,
 				arguments: (event.content_block.input as Record<string, unknown>) ?? {},
 				index: event.index,
-				[kSdkToolName]: event.content_block.name,
 			};
 			setStreamingPartialJson(toolBlock, "");
 			c.turnBlocks.push(toolBlock);
@@ -1893,7 +1906,7 @@ function processStreamEvent(
 			setStreamingPartialJson(block, partialJson);
 			const parsed = parseStreamingJsonThrottled(partialJson, block[kStreamingLastParseLen] ?? 0);
 			if (parsed) {
-				block.arguments = mapToolArgs(block[kSdkToolName], parsed.value);
+				block.arguments = parsed.value;
 				block[kStreamingLastParseLen] = parsed.parsedLen;
 			}
 			c.currentPiStream!.push({ type: "toolcall_delta", contentIndex: index, delta: event.delta.partial_json, partial: c.turnOutput });
@@ -1920,8 +1933,7 @@ function processStreamEvent(
 			clearStreamingPartialJson(block);
 			if (!args) return; // retain the unfinished marker, never publish a preview as final
 			delete block.index;
-			block.arguments = mapToolArgs(block[kSdkToolName], args);
-			delete block[kSdkToolName];
+			block.arguments = args;
 			c.currentPiStream!.push({ type: "toolcall_end", contentIndex: index, toolCall: block, partial: c.turnOutput });
 		}
 		return;
@@ -2035,14 +2047,15 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
 			if (c.replacementPrefix !== undefined && output.stopReason !== "length") {
 				throw new Error("Claude Code replaced a cut-off reply with an unframed tool batch; no tools were run.");
 			}
+			const name = customToolNameToPi.get(block.name);
+			if (!name) continue;
 			ensureTurnStarted(c);
 			c.turnSawToolCall = true;
 			c.turnToolCallIds.push(block.id);
-			const name = mapToolName(block.name, customToolNameToPi);
 			const args = toolArguments(block.input);
 			c.turnBlocks.push({
 				type: "toolCall", id: block.id, name,
-				arguments: args ? mapToolArgs(block.name, args) : {},
+				arguments: args ?? {},
 				...(args ? {} : { index: -1 }), // invalid final input
 			});
 			const idx = c.turnBlocks.length - 1;
@@ -2322,7 +2335,7 @@ async function deliverToolResults(c: QueryContext, results: McpResult[], midTurn
 			break;
 		}
 	}
-	for (const result of results) {
+	for (const result of results.map(wholeResult)) {
 		const id = result.toolCallId;
 		if (id && c.pendingToolCalls.has(id)) {
 			const pending = c.pendingToolCalls.get(id)!;
@@ -2477,7 +2490,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const usesOutputStyle = Boolean(promptParts.personality && forward.personality !== false &&
 		!providerSettings.claudeOutputStyle && providerSettings.personaAs !== "append");
 	const projectedAppend = composeAppend(promptParts, usesOutputStyle ? { ...forward, personality: false } : forward);
-	const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context, owner.askClaudeToolName);
+	const { mcpTools, customToolNameToSdk, customToolNameToPi, toolAliases } = resolveMcpTools(context, owner.askClaudeToolName, owner.activeTools());
 	const planFingerprint = callFingerprint(
 		[projectedAppend, usesOutputStyle ? promptParts.personality : undefined],
 		mcpTools,
@@ -2733,7 +2746,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		// Acknowledgements distinguish consumed steers from input still waiting to be delivered.
 		extraArgs: { "replay-user-messages": null },
 		...thinkingOptions(thinking),
-		...(mcpServers ? { mcpServers } : {}),
+		...(mcpServers ? { mcpServers, toolAliases } : {}),
 		...(resumeSessionId ? { resume: resumeSessionId, ...(fork ? { forkSession: true, resumeSessionAt: forkAt } : {}) } : {}),
 		...(freshSessionId ? { sessionId: freshSessionId } : {}),
 		...(!persistent ? { persistSession: false } : {}),
@@ -3358,6 +3371,8 @@ export default async function (pi: ExtensionAPI) {
 		.map((m) => cacheSeconds ? { ...m, promptCache: { short: cacheSeconds, long: cacheSeconds } } : m);
 
 	const owner = new BridgeSession({ settings: providerSettings, longContext, models });
+	// Throws until the host has connected its extension actions, which a program that embeds OMP may never do.
+	owner.activeTools = () => { try { return pi.getActiveTools(); } catch { return []; } };
 	let authNoticeShown = false;
 	const askPrivacy = new WeakMap<object, ompSettings.Settings>();
 	// Older OMP releases may not export this policy module; only delegation fails closed.
@@ -3394,6 +3409,7 @@ export default async function (pi: ExtensionAPI) {
 			id: ctx.sessionManager.getSessionId(),
 			saved: Boolean(ctx.sessionManager.getSessionFile()),
 			ended: owner.ended.signal,
+			tools: owner.activeTools(),
 		};
 		return { ...event.payload as object, claudeBridgeSession };
 	});

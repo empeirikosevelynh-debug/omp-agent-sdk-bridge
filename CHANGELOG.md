@@ -21,6 +21,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - When Anthropic won't serve a request from your plan because it comes from a third-party app, stop and show its message with what you can do, instead of suggesting a retry after the reset.
 - Don't cut off a tool call that runs longer than two minutes, such as a `wait` for subagents, when `CLAUDE_AUTO_BACKGROUND_TASKS` is on.
 - When the connection drops in the middle of a reply, retry or continue as OMP does on its built-in providers, in subagents too. Before, a half-written command could run, and an agent whose reply broke off after a complete tool call waited forever.
+- Run each tool call once and give it its own result, also when Claude uses OMP's short tool name, as the `orchestrate` instructions do, or a name that doesn't exist. OMP ran calls that Claude Code had refused, and other calls in the same reply could get their results.
+- Give Claude long tool output as OMP sends it. Claude Code cut a failed command's output at 10,000 characters and replaced other results over 50,000 with a short preview.
+- Don't let a low `MCP_TOOL_TIMEOUT` of your own cut off OMP's tools. After the first cut, no tool worked for the rest of the turn.
 
 ## [1.2.0] - 2026-12-23
 

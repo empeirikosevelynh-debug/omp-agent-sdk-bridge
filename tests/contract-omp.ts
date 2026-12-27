@@ -151,7 +151,7 @@ try {
 	const model = { id: "claude-haiku-5-5", api: "claude-bridge", provider: "claude-bridge" } as never;
 	qc.resetTurnState(model);
 	qc.currentPiStream = { push() {}, end() {} } as never;
-	const feed = (event: unknown) => __test.processStreamEvent({ type: "stream_event", event } as never, new Map(), model, qc);
+	const feed = (event: unknown) => __test.processStreamEvent({ type: "stream_event", event } as never, new Map([[`${MCP_TOOL_PREFIX}write`, "write"]]), model, qc);
 	feed({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_1", name: `${MCP_TOOL_PREFIX}write`, input: {} } });
 	feed({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: "{\"path\": \"a.txt\", \"content\": \"Rain ta" } });
 	const streaming = qc.turnBlocks[0];

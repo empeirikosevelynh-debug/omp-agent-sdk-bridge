@@ -31,6 +31,14 @@ export const parts = (request) => request.messages.flatMap((message) =>
 	blocksOf(message.content).map((block) => ({ role: message.role, type: block.type, text: blockText(block) })));
 export const conversation = (request) => parts(request).map((part) => part.text).join("\n");
 export const systemText = (request) => blocksOf(request.system).map(blockText).join("\n");
+/** Every tool call of the conversation as { name, failed, result }, in order. */
+export const toolCalls = (request) => {
+	const blocks = request.messages.flatMap((message) => blocksOf(message.content));
+	return blocks.filter((block) => block.type === "tool_use").map(({ id, name }) => {
+		const answer = blocks.find((block) => block.type === "tool_result" && block.tool_use_id === id);
+		return { name, failed: Boolean(answer?.is_error), result: answer && blockText(answer) };
+	});
+};
 export const toolNamed = (request, name) => (request.tools ?? []).find((tool) => tool.name === `mcp__custom-tools__${name}`);
 
 /** "Main", a subagent's name, or undefined for side requests such as titles. */
@@ -47,12 +55,13 @@ export const REFUSAL = "Third-party apps now draw from your extra usage, not you
 const say = (text) => ({ type: "text", text });
 /** A block's text the way it is streamed. */
 const wireText = (block) => block.type === "tool_use" ? JSON.stringify(block.input) : block.text;
-const call = (name, input) => ({ type: "tool_use", name: `mcp__custom-tools__${name}`, input });
 
 /**
  * An orchestrator that dispatches `plan.tasks` in one `task` call, waits for every
  * result and says ORCHESTRATION-COMPLETE, and subagents that write one file each.
  * - plan.first: tool calls the main agent makes before it dispatches, one per reply
+ * - plan.beside: tool calls it makes in the same reply as its first `task` call, ahead of it
+ * - plan.shortNames: it and its subagents call tools by OMP's names, without Claude Code's prefix
  * - plan.meanwhile: tool call it makes once while subagents run, instead of waiting
  * - plan.second: { after, tasks }: tasks it dispatches once `after` results are in and the other subagents are busy
  * - plan.followUp: with every result in, it sends each subagent another message and waits for the answers
@@ -68,9 +77,10 @@ export function orchestrator(plan) {
 	const result = (task) => task.refused ? REFUSAL : `RESULT-${task.name}.`;
 	const remark = (from) => from.remark ? [say(from.remark)] : [];
 	const allTasks = [...plan.tasks, ...(plan.second?.tasks ?? [])];
+	const call = (name, input) => ({ type: "tool_use", name: plan.shortNames ? name : `mcp__custom-tools__${name}`, input });
 	const busy = new Set();
 	let { cut } = plan;
-	const dispatch = (tasks) => ({ blocks: [call("task", {
+	const dispatch = (tasks, beside = []) => ({ blocks: [...beside, call("task", {
 		context: "# Goal\nSHARED-CONTEXT for every subagent",
 		tasks: tasks.map((task) => ({
 			name: task.name, agent: task.agent ?? "task", solutionSpace: "one fix",
@@ -82,12 +92,12 @@ export function orchestrator(plan) {
 		const agent = agentOf(request);
 		const text = conversation(request);
 		const calls = request.messages.flatMap((message) => blocksOf(message.content)).filter((block) => block.type === "tool_use");
-		const called = (tool) => calls.filter((block) => block.name.endsWith(`__${tool}`));
+		const called = (tool) => calls.filter((block) => block.name === tool || block.name.endsWith(`__${tool}`));
 		if (agent === "Main") {
 			if (plan.first?.[calls.length]) return { blocks: [plan.first[calls.length]] };
 			if (!called("task").length) {
 				if (plan.trigger && !text.includes(plan.trigger)) return { blocks: [say("Nothing to orchestrate yet.")] };
-				return dispatch(plan.tasks);
+				return dispatch(plan.tasks, plan.beside);
 			}
 			const heard = parts(request).filter((part) => part.type !== "tool_use").map((part) => part.text).join("\n");
 			if (plan.second && called("task").length < 2) {

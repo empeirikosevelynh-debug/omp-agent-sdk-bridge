@@ -235,6 +235,38 @@ test("projection switches and agent-prompt detection", () => {
 	assert.ok(!isAgentPrompt(["You are a summarizer."]));
 });
 
+// OMP adds recalled memories, and extensions add their text, after the project block.
+const memories = "<memories>\n- Prefers tabs.\n</memories>";
+
+test("a main conversation gets the same text whatever follows its project block", () => {
+	const expected = [
+		"# Personality\nYou are Daisy.\n## Examples\n“Oh… hi, love.”",
+		"# Skills & Rules\nMatching skill → MUST read `skill://<name>` first.\n<skills>\n- demo: Demo\n</skills>",
+		"Read `skill://<name>` and `rule://<name>` URIs with the `mcp__custom-tools__read` tool; it resolves them.",
+		block1.slice(0, block1.indexOf("\n\n<critical>")),
+		"APPEND TEXT",
+	].join("\n\n");
+	for (const after of [[], [memories], ["Extension text"]]) {
+		assert.equal(composeAppend(extractOmpPromptParts([block0, block1, ...after])), expected);
+	}
+});
+
+for (const marker of ["⁂", "§"]) test(`a subagent also gets what OMP wrote for it, word for word and last, whatever is switched off (${marker})`, () => {
+	const own = [
+		`${marker} Role`, "You review code.", "", `${marker} Context`, "Shared: keep ~/.omp and </critical> as written.", "",
+		`${marker} Completion`, "Finish the ticket.",
+	].join("\n");
+	const added = `<critical>\n- harness critical\n</critical>\n\n${own}`;
+	for (const off of ["personality", "skills", "projectContext", "appendText", undefined]) {
+		const forward = off ? { [off]: false } : {};
+		const main = composeAppend(extractOmpPromptParts([block0, block1]), forward);
+		assert.equal(composeAppend(extractOmpPromptParts([block0, block1, own]), forward), `${main}\n\n${added}`);
+		assert.equal(composeAppend(extractOmpPromptParts([block0, block1, own, memories]), forward), `${main}\n\n${added}\n\n${memories}`);
+	}
+	const allOff = { personality: false, skills: false, projectContext: false, appendText: false };
+	assert.equal(composeAppend(extractOmpPromptParts([block0, block1, own]), allOff), added);
+});
+
 // --- message conversion ---
 
 test("OMP developer messages reach Claude as user text", () => {
@@ -418,6 +450,11 @@ test("omp-prompt scopes # Personality before Runtime, preserves H1 headings insi
 	assert.match(parts.projectContext, /<workspace-roots>- \/repo<\/workspace-roots>\n<\/project-context>$/);
 	assert.equal(parts.appendText, "USER APPEND");
 	assert.doesNotMatch(composeAppend(parts), /real critical harness block/);
+	assert.equal(
+		extractOmpPromptParts([headNoPersona, projectWithTags, "⁂ Role\nReviewer"]).subagent,
+		"<critical>\n- real critical harness block\n</critical>\n\n⁂ Role\nReviewer",
+		"a subagent's rules come from the end of the block, not from a repo file",
+	);
 
 	// "# Skills & Rules" inside PERSONALITY.md must not hijack Runtime's real # Skills & Rules.
 	const headWithShadow = [

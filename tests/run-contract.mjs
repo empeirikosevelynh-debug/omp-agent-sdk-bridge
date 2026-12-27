@@ -25,13 +25,14 @@ try {
 	}));
 	writeFileSync(join(bridgeDir, "skill", "SKILL.md"), "SKILL FIXTURE BODY\n");
 	writeFileSync(join(bridgeDir, "skill", "reference.txt"), "REFERENCE FIXTURE BODY\n");
-	// The bridge's real /move contract rediscovers globally installed extensions.
+	// OMP logs to the home folder, and the bridge's real /move contract rediscovers
+	// globally installed extensions there.
 	const bridgeHome = {
 		HOME: bridgeDir, USERPROFILE: bridgeDir,
 		XDG_DATA_HOME: bridgeDir, XDG_STATE_HOME: bridgeDir, XDG_CACHE_HOME: bridgeDir,
 	};
 	for (const [command, args, env] of [
-		["bun", ["tests/contract-omp.ts"]],
+		["bun", ["tests/contract-omp.ts"], bridgeHome],
 		["bun", ["tests/contract-bridge.mjs"], bridgeHome],
 		["bun", ["tests/contract-mirror-ownership.mjs"]],
 		["bun", ["tests/contract-usage-storage.mjs"]],

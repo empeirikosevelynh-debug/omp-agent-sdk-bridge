@@ -168,6 +168,11 @@ export function isPlanLimitMessage(message: string): boolean {
 	return PLAN_LIMIT_ERROR.test(message) || PLAN_REFUSAL.test(message) || message.includes(PLAN_LIMIT_HINT);
 }
 
+/** True when asking again can't help: the plan, its credits or the sign-in are up to the user. */
+export function needsUser(message: string): boolean {
+	return isPlanLimitMessage(message) || explainClaudeError(message) !== message;
+}
+
 /** The OMP-facing reset hint for a plan-limit stop. */
 export function ompPlanLimitHint(resetsAtMs: number | undefined, now: Date = new Date()): string {
 	if (resetsAtMs !== undefined && resetsAtMs <= 8.64e15 && resetsAtMs > now.getTime()) {

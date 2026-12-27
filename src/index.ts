@@ -46,7 +46,7 @@ import { idleWarmWorthwhile, subscriptionWarmingAction } from "./cache-warming.j
 import { cacheReadableAt } from "./cache-settle.js";
 import { buildUsageReport, recordUsageObservation } from "./usage-report.js";
 import { buildActionSummary, type ToolCallState } from "./askclaude-ui.js";
-import { explainRateLimitFailure, isExtraUsage, isPlanLimitMessage, newRateLimitTracker, nextRateLimitStop, rateLimitNotice } from "./rate-limit.js";
+import { explainRateLimitFailure, isExtraUsage, isPlanLimitMessage, needsUser, newRateLimitTracker, nextRateLimitStop, rateLimitNotice } from "./rate-limit.js";
 import { QueryMeter, detectMiss, formatReport, formatTokens, promptTokens, summarizeLedger, tokensFromReport, type Fingerprint, type LedgerEntry, type PrevCall, type SyncPath } from "./usage-ledger.js";
 import { appendLedger, readLedger, readUsageState, updateUsageState } from "./usage-storage.js";
 
@@ -2078,6 +2078,15 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
 	if (c.turnSawToolCall) finishToolBatch(c);
 }
 
+/**
+ * Stops a query that isn't done. interrupt() alone lets the current API call finish. close() alone lets Claude Code
+ * take a tool call that still waits for interrupted, and ask Claude again until its process is gone.
+ */
+function stopQuery(query: Query | null): void {
+	void query?.interrupt().catch(() => {});
+	try { query?.close(); } catch {}
+}
+
 /** Background consumer: iterates the SDK generator, pushing events to currentPiStream.
  *  Runs until the query ends. Per turn, the SDK yields stream_events (deltas), then
  *  an assistant message (completed blocks). On tool_use, the stream is ended by
@@ -2149,6 +2158,13 @@ async function consumeQuery(
 		// Claude Code's own words about a reply that broke off or never came, not a new reply. If that ends the turn, the result says them again.
 		if (message.type === "assistant" && !message.parent_tool_use_id && message.error &&
 			(uncategorizedError || queryCtx.brokenBatch || (queryCtx.streamedResponse && !queryCtx.streamedStop))) {
+			// It gave the reply up, yet waits for a call it has already started before it ends the turn. OMP never got
+			// that call, so the reply fails as a whole, as it does with OMP's own provider.
+			if (queryCtx.currentPiStream && queryCtx.turnOutput && queryCtx.turnBlocks.some((block, index) =>
+				index >= queryCtx.responseStart && block.type === "toolCall" && block.index === undefined)) {
+				stopQuery(sdkQuery);
+				throw new Error(message.message.content.map((block) => block.type === "text" ? block.text : "").join(""));
+			}
 			queryCtx.brokenBatch = false;
 			continue;
 		}
@@ -2182,10 +2198,11 @@ async function consumeQuery(
 			if (isErrorResult(message) || (!moreInput && !memory)) queryCtx.promptStream?.end();
 			if (isErrorResult(message)) {
 				if (queryCtx.failedResponse !== "schema_enforcement_failed") {
-					// No category, and no HTTP status that rules out another try: the reply broke off or never came. OMP asks again if the error says so.
+					// No category, and nothing that rules out another try: the reply broke off or never came. OMP asks again if the error says so.
+					const error = resultErrorText(message);
 					const damaged = uncategorizedError && message.subtype === "success" && message.terminal_reason === "api_error" &&
-						(message.api_error_status ?? 500) >= 500;
-					queryCtx.resultError = `${damaged ? `${BROKEN_STREAM} message_${queryCtx.streamedResponse ? "stop" : "start"}: ` : ""}${resultErrorText(message)}`;
+						(message.api_error_status ?? 500) >= 500 && !queryCtx.rateLimitStop && !needsUser(error);
+					queryCtx.resultError = `${damaged ? `${BROKEN_STREAM} message_${queryCtx.streamedResponse ? "stop" : "start"}: ` : ""}${error}`;
 				}
 				debug(`consumeQuery: error result (${message.subtype})`);
 				break;
@@ -2254,7 +2271,7 @@ async function consumeQuery(
 				break;
 		}
 		if (queryCtx.terminalTurn) {
-			sdkQuery.close();
+			stopQuery(sdkQuery);
 			break;
 		}
 	}
@@ -2820,13 +2837,6 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	// 4. Capture context for abort handling
 	const abortCtx = queryCtx;
 
-	const requestAbort = () => {
-		// interrupt() asks the CLI to stop gracefully; close() kills it immediately.
-		// Both are needed — interrupt alone lets the current API call finish.
-		const active = queryCtx.activeQuery;
-		void active?.interrupt().catch(() => {});
-		try { active?.close(); } catch {}
-	};
 	let tornDown = false;
 	const teardown = () => {
 		if (tornDown) return;
@@ -2836,7 +2846,8 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		setSignal(undefined);
 		turnMeter.close();
 		queryCtx.bindObservers();
-		try { queryCtx.activeQuery?.close(); } catch {}
+		if (queryCtx.pendingToolCalls.size) stopQuery(queryCtx.activeQuery);
+		else try { queryCtx.activeQuery?.close(); } catch {}
 		for (const pending of queryCtx.pendingToolCalls.values()) {
 			pending.resolve({ content: [{ type: "text", text: "Query ended" }], isError: true });
 		}
@@ -2869,7 +2880,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		for (const pending of abortCtx.pendingToolCalls.values()) { pending.resolve({ content: [{ type: "text", text: "Operation aborted" }] }); }
 		abortCtx.pendingToolCalls.clear();
 		abortCtx.pendingResults.clear();
-		requestAbort();
+		stopQuery(queryCtx.activeQuery);
 	};
 	const setSignal = (signal: AbortSignal | undefined) => {
 		turnSignal?.removeEventListener("abort", onAbort);
@@ -2889,7 +2900,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		for (const pending of queryCtx.pendingToolCalls.values()) { pending.resolve({ content: [{ type: "text", text: "Stopped: Extra Usage" }], isError: true }); }
 		queryCtx.pendingToolCalls.clear();
 		queryCtx.pendingResults.clear();
-		requestAbort();
+		stopQuery(queryCtx.activeQuery);
 	};
 
 	// Background consumer — runs until query ends

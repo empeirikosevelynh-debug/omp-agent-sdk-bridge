@@ -235,6 +235,13 @@ console.log("ok   completed assistant + result fallback emits the answer once");
 	assert.equal(empty.result.stopReason, "error");
 	assert.equal(empty.emitted, "");
 	assert.equal(empty.result.errorMessage, "Anthropic stream envelope error: stream ended before message_start: API Error: Stream ended without receiving any events");
+	// OMP goes on after any error worded like that, so a refusal is passed on as it is, even one in the middle of a reply.
+	const refusal = "API Error: Third-party apps now draw from your extra usage, not your plan limits.";
+	const refused = await collect([...cut,
+		{ type: "assistant", message: { content: [{ type: "text", text: refusal }] }, error: "unknown" },
+		{ type: "result", subtype: "success", is_error: true, result: refusal, api_error_status: null, terminal_reason: "api_error" }]);
+	assert.equal(refused.result.stopReason, "error");
+	assert.ok(refused.result.errorMessage.startsWith(`${refusal}\n\nAnthropic does not serve this request from the Claude plan`), refused.result.errorMessage);
 	const status401 = await collect([
 		{ type: "assistant", message: { content: [{ type: "text", text: "Failed to authenticate. API Error: 401 bad token" }] }, error: "authentication_failed" },
 		{ type: "result", subtype: "success", is_error: true, result: "Failed to authenticate. API Error: 401 bad token", api_error_status: 401, terminal_reason: "api_error" }]);
@@ -285,6 +292,18 @@ console.log("ok   SDK block interleaving, replacement replies, and truncation pr
 	const again = await streamSimple(model, context, { apiKey, sessionId: "broken-reply-again", cwd: agentDir }).result();
 	assert.equal(again.stopReason, "toolUse", again.errorMessage);
 	assert.deepEqual(again.content.map(({ id }) => id), ["again"]);
+
+	// On some errors, such as a rate limit, Claude Code gives the reply up without closing it, and ends the turn
+	// only after the call it has already started. OMP never got that call, so the turn would stay open for good.
+	messages = async function* () {
+		yield* [start("msg_limited"), ...toolBlock(0, "started", true)];
+		yield { type: "assistant", message: { id: "msg_limit", content: [{ type: "text", text: "API Error: Rate limited" }] }, error: "unknown" };
+		await new Promise((resolve) => setTimeout(resolve, 5000));
+	};
+	const limited = await registered.streamSimple(model, context, { ...options, sessionId: "broken-reply-limited" }).result();
+	assert.equal(limited.stopReason, "error");
+	assert.equal(limited.errorMessage, "API Error: Rate limited");
+	assert.deepEqual(limited.content, []);
 	await new Promise(setImmediate);
 }
 console.log("ok   a reply that breaks off keeps its complete calls and drops the one that was cut");

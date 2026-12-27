@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import { MAIN, REFUSAL, conversation, parts, runOmp, systemText, toolCalls, toolNamed } from "./e2e-harness.mjs";
+import { MAIN, OVERLOADED, REFUSAL, REFUSED, conversation, parts, runOmp, systemText, toolCalls, toolNamed } from "./e2e-harness.mjs";
 
 const NOTICE = "User message: orchestration request.";
 const prompt = `orchestrate ${MAIN}: build the files`;
@@ -175,12 +175,21 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 	});
 
 	test("a text cut short by an overloaded API goes on where it stopped, once it is on the screen", async (t) => {
-		const run = await runOmp(t, { prompt, typed: [], plan: { cut: { before: "-COMPLETE", error: true }, tasks: [{ name: "Alpha" }] } });
+		const run = await runOmp(t, { prompt, typed: [], plan: { cut: { before: "-COMPLETE", error: OVERLOADED }, tasks: [{ name: "Alpha" }] } });
 		completed(run);
 		assert.match(conversation(run.main.at(-1)), /\nORCHESTRATION\n[^]*Continue exactly where it stopped/, "OMP's own request to go on");
 	});
 
-	for (const [how, error] of [["a lost connection", false], ["an overloaded API", true]]) {
+	test("a refusal in the middle of a reply ends the turn: its `task` call doesn't run, and nothing more is sent", async (t) => {
+		const plan = { remark: "Dispatched, and now I wait.", cut: { before: ", and now", error: REFUSED }, tasks: [{ name: "Alpha" }] };
+		const run = await runOmp(t, { prompt, typed: [], plan });
+		assert.equal(run.code, 0, run.output);
+		assert.match(run.output, /ERROR API Error: Third-party apps now draw/);
+		assert.equal(run.main.length, 1);
+		assert.ok(!existsSync(join(run.project, "alpha.txt")));
+	});
+
+	for (const [how, error] of [["a lost connection"], ["an overloaded API", OVERLOADED]]) {
 		test(`a command cut short by ${how} never runs as it stands, and Claude is asked again`, async (t) => {
 			const run = await runOmp(t, {
 				prompt, plan: { first: [bash("echo HALF >> ran.txt; echo WHOLE >> ran.txt")], cut: { before: "; echo WHOLE", error }, tasks: [{ name: "Alpha" }] },

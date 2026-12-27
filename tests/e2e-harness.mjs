@@ -51,6 +51,8 @@ export function agentOf(request) {
 
 /** Anthropic's answer to a plan login that it does not serve through a third-party app. */
 export const REFUSAL = "Third-party apps now draw from your extra usage, not your plan limits. Add more at claude.ai/settings/usage and keep going.";
+export const REFUSED = { type: "invalid_request_error", message: REFUSAL };
+export const OVERLOADED = { type: "overloaded_error", message: "Overloaded" };
 
 const say = (text) => ({ type: "text", text });
 /** A block's text the way it is streamed. */
@@ -67,7 +69,7 @@ const wireText = (block) => block.type === "tool_use" ? JSON.stringify(block.inp
  * - plan.followUp: with every result in, it sends each subagent another message and waits for the answers
  * - plan.remark, task.remark: text after the `task` call, or after the subagent's `write` call
  * - plan.cut: { before, error }: the first reply with the text `before` breaks off there, because the connection
- *   drops or, with `error`, because the API reports that it is overloaded
+ *   drops or, with `error`, because the API reports that error, such as OVERLOADED
  * - task.delay: milliseconds the subagent's first reply takes
  * - task.busy: seconds the subagent spends in its first tool call
  * - task.ask: the subagent messages Main before it finishes
@@ -115,7 +117,7 @@ export function orchestrator(plan) {
 		}
 		const task = allTasks.find((candidate) => candidate.name === agent);
 		if (!task) return { blocks: [say("medium")] };
-		if (task.refused) return { refusal: REFUSAL };
+		if (task.refused) return { error: REFUSED };
 		if (text.includes(`FOLLOW-UP-${task.name}.`)) return { blocks: [say(`ANSWER-${task.name}.`)] };
 		if (task.busy && !calls.length) {
 			busy.add(task.name);
@@ -149,8 +151,8 @@ async function mockApi(decide) {
 		if (req.url.includes("count_tokens")) return json(200, { input_tokens: 1000 });
 		const request = JSON.parse(Buffer.concat(chunks).toString("utf8"));
 		const id = requests.push({ ...request, userAgent: req.headers["user-agent"] ?? "" });
-		const { delay = 0, blocks, refusal, cut } = decide(request);
-		if (refusal) return json(400, { type: "error", error: { type: "invalid_request_error", message: refusal } });
+		const { delay = 0, blocks, error, cut } = decide(request);
+		if (error) return json(400, { type: "error", error });
 		if (delay) await new Promise((resolve) => { setTimeout(resolve, delay); });
 		const content = blocks.map((block, i) => block.type === "tool_use" ? { ...block, id: `toolu_mock_${id}_${i}` } : block);
 		const stop = blocks.some((block) => block.type === "tool_use") ? "tool_use" : "end_turn";
@@ -171,7 +173,7 @@ async function mockApi(decide) {
 				// What was sent has to arrive before the connection goes.
 				await new Promise((resolve) => { setTimeout(resolve, 300); });
 				if (!cut.error) return req.socket.destroy();
-				send({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } });
+				send({ type: "error", error: cut.error });
 				return res.end();
 			}
 			send({ type: "content_block_stop", index });

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { explainClaudeError, explainPlanLimit, explainRateLimitFailure, formatResetsAt, isExtraUsage, isPlanLimitMessage, newRateLimitTracker, nextRateLimitStop, rateLimitNotice } from "../src/rate-limit.ts";
+import { explainClaudeError, explainPlanLimit, explainRateLimitFailure, formatResetsAt, isExtraUsage, isPlanLimitMessage, needsUser, newRateLimitTracker, nextRateLimitStop, rateLimitNotice } from "../src/rate-limit.ts";
 
 // SDKRateLimitInfo units: utilization is a fraction 0..1, resetsAt is Unix seconds.
 const inAnHour = Math.floor(Date.now() / 1000) + 3600;
@@ -73,6 +73,18 @@ test("an Extra Usage error suggests waiting only when it names a reset", () => {
 		assert.match(msg, /\btop up\b/, "OMP's word for a billing stop, which it doesn't sit out");
 	}
 	assert.match(explainRateLimitFailure("You're out of extra usage · resets 5pm (Europe/Budapest)"), /wait for your plan window to reset/);
+});
+
+test("only what the user has to resolve rules out asking again", () => {
+	for (const error of [
+		"API Error: Third-party apps now draw from your extra usage, not your plan limits.",
+		"API Error: You're out of extra usage. Add more at claude.ai/settings/usage and keep going.",
+		"You've hit your session limit · resets 4am (Europe/Budapest)",
+		"Not logged in · Please run /login",
+	]) assert.equal(needsUser(error), true, error);
+	for (const error of ["API Error: Internal server error", "API Error: Overloaded", "API Error: Stream ended without receiving any events"]) {
+		assert.equal(needsUser(error), false, error);
+	}
 });
 
 test("late Claude usage warnings stay silent on Codex and resume when switching back", () => {

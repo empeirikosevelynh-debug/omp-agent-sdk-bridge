@@ -97,7 +97,7 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 		assert.ok(!run.main.some((request) => conversation(request).includes("This tool call was withdrawn")), "the call was withdrawn");
 	});
 
-	test("isolated subagents leave the main conversation running", { todo: "their copy of the bridge takes over the parent's provider" }, async (t) => {
+	test("isolated subagents leave the main conversation running", async (t) => {
 		const run = await runOmp(t, { prompt, config: "task:\n  isolation:\n    enabled: true\n", plan: { tasks: [{ name: "Alpha", isolated: true }] } });
 		completed(run);
 	});
@@ -117,15 +117,11 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 		assert.doesNotMatch(partWith(run, REFUSAL).text, /limit reached|then retry/i);
 	});
 
-	test("more subagents than OMP keeps on its main thread all report back", async (t) => {
-		completed(await runOmp(t, { prompt, plan: { tasks: twelve(2) }, timeout: 90_000 }));
-	});
-
-	test("each of them answers a message sent after its result", { todo: "the ones in worker threads can't continue their conversation" }, async (t) => {
+	test("more subagents than OMP keeps on its main thread all report back, and answer a message sent after that", async (t) => {
 		completed(await runOmp(t, { prompt, plan: { tasks: twelve(2), followUp: true }, timeout: 90_000 }));
 	});
 
-	test("a second wave leaves the busy subagents of the first one running", { todo: "a new subagent registers the provider again, and the ones in worker threads lose their open tool call" }, async (t) => {
+	test("a second wave leaves the busy subagents of the first one running", async (t) => {
 		completed(await runOmp(t, { prompt, plan: { tasks: twelve(8), second: { after: 8, tasks: [{ name: "Late" }] } }, timeout: 90_000 }));
 	});
 

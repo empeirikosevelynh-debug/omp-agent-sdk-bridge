@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { explainClaudeError, explainPlanLimit, formatResetsAt, isExtraUsage, newRateLimitTracker, nextRateLimitStop, rateLimitNotice } from "../src/rate-limit.ts";
+import { explainClaudeError, explainPlanLimit, explainRateLimitFailure, formatResetsAt, isExtraUsage, isPlanLimitMessage, newRateLimitTracker, nextRateLimitStop, rateLimitNotice } from "../src/rate-limit.ts";
 
 // SDKRateLimitInfo units: utilization is a fraction 0..1, resetsAt is Unix seconds.
 const inAnHour = Math.floor(Date.now() / 1000) + 3600;
@@ -49,6 +49,30 @@ test("explainClaudeError adds guidance for Extra Usage and login failures, passe
 	assert.match(explainClaudeError("400 Third-party apps now draw from your extra usage"), /does not try to avoid/);
 	assert.match(explainClaudeError("Not logged in · Please run /login"), /Claude Code's own login/);
 	assert.equal(explainClaudeError("boom"), "boom");
+});
+
+test("a request Anthropic won't serve from the plan is a stop, whatever the plan's windows say", () => {
+	const refusal = "API Error: 400 Third-party apps now draw from your extra usage, not your plan limits. Add more at claude.ai/settings/usage and keep going.";
+	const full = { status: "rejected", rateLimitType: "five_hour", resetsAt: inAnHour };
+	for (const info of [undefined, full, { ...full, errorCode: "credits_required" }]) {
+		const msg = explainRateLimitFailure(refusal, info);
+		assert.ok(msg.startsWith(`${refusal}\n\n`), "Anthropic's own words come first");
+		assert.match(msg, /stops here until the user decides .*usage credits.*API key.*Claude Code directly/);
+		assert.doesNotMatch(msg, /limit reached|then retry|reset/i);
+		assert.ok(isPlanLimitMessage(msg), "its text is dropped from the failed turn like a limit's");
+	}
+});
+
+test("an Extra Usage error suggests waiting only when it names a reset", () => {
+	for (const error of [
+		"API Error: 400 You're out of extra usage. Add more at claude.ai/settings/usage and keep going.",
+		"API Error: Extra usage is required for 1M context · run /extra-usage to enable, or /model to switch to standard context",
+	]) {
+		const msg = explainRateLimitFailure(error);
+		assert.doesNotMatch(msg, /wait|reset|retry/i);
+		assert.match(msg, /\btop up\b/, "OMP's word for a billing stop, which it doesn't sit out");
+	}
+	assert.match(explainRateLimitFailure("You're out of extra usage · resets 5pm (Europe/Budapest)"), /wait for your plan window to reset/);
 });
 
 test("late Claude usage warnings stay silent on Codex and resume when switching back", () => {

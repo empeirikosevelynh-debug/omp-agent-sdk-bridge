@@ -40,6 +40,9 @@ export function agentOf(request) {
 
 // --- The scripted model ---
 
+/** Anthropic's answer to a plan login that it does not serve through a third-party app. */
+export const REFUSAL = "Third-party apps now draw from your extra usage, not your plan limits. Add more at claude.ai/settings/usage and keep going.";
+
 const say = (text) => ({ type: "text", text });
 const call = (name, input) => ({ type: "tool_use", name: `mcp__custom-tools__${name}`, input });
 
@@ -50,9 +53,10 @@ const call = (name, input) => ({ type: "tool_use", name: `mcp__custom-tools__${n
  * - plan.meanwhile: tool call it makes once while subagents run, instead of waiting
  * - task.delay: milliseconds the subagent's first reply takes
  * - task.ask: the subagent messages Main before it finishes
+ * - task.refused: the API refuses the subagent's requests with REFUSAL
  */
 export function orchestrator(plan) {
-	const result = (task) => `RESULT-${task.name}`;
+	const result = (task) => task.refused ? REFUSAL : `RESULT-${task.name}`;
 	return (request) => {
 		const agent = agentOf(request);
 		const text = conversation(request);
@@ -78,6 +82,7 @@ export function orchestrator(plan) {
 		}
 		const task = plan.tasks.find((candidate) => candidate.name === agent);
 		if (!task) return { blocks: [say("medium")] };
+		if (task.refused) return { refusal: REFUSAL };
 		if (toolNamed(request, "write") && !calls.length) {
 			return { delay: task.delay, blocks: [call("write", { path: `${task.name.toLowerCase()}.txt`, content: `made by ${task.name}\n` })] };
 		}
@@ -99,7 +104,8 @@ async function mockApi(decide) {
 		if (req.url.includes("count_tokens")) return json(200, { input_tokens: 1000 });
 		const request = JSON.parse(Buffer.concat(chunks).toString("utf8"));
 		const id = requests.push({ ...request, userAgent: req.headers["user-agent"] ?? "" });
-		const { delay = 0, blocks } = decide(request);
+		const { delay = 0, blocks, refusal } = decide(request);
+		if (refusal) return json(400, { type: "error", error: { type: "invalid_request_error", message: refusal } });
 		if (delay) await new Promise((resolve) => { setTimeout(resolve, delay); });
 		const content = blocks.map((block, i) => block.type === "tool_use" ? { ...block, id: `toolu_mock_${id}_${i}` } : block);
 		const stop = blocks.some((block) => block.type === "tool_use") ? "tool_use" : "end_turn";

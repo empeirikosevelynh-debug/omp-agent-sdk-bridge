@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import { MAIN, conversation, parts, runOmp, systemText, toolNamed } from "./e2e-harness.mjs";
+import { MAIN, REFUSAL, conversation, parts, runOmp, systemText, toolNamed } from "./e2e-harness.mjs";
 
 const NOTICE = "User message: orchestration request.";
 const prompt = `orchestrate ${MAIN}: build the files`;
@@ -88,6 +88,13 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 	test("isolated subagents leave the main conversation running", { todo: "their copy of the bridge takes over the parent's provider" }, async (t) => {
 		const run = await runOmp(t, { prompt, config: "task:\n  isolation:\n    enabled: true\n", plan: { tasks: [{ name: "Alpha", isolated: true }] } });
 		completed(run);
+	});
+
+	test("a subagent that Anthropic won't serve from the plan fails at once, and nothing suggests a retry", { todo: "the refusal is taken for a plan limit that resets" }, async (t) => {
+		// Without a ceiling OMP sits out a usage limit, however long, and sends the request again.
+		const run = await runOmp(t, { prompt, config: "retry:\n  maxDelayMs: 0\n", plan: { tasks: [{ name: "Alpha", refused: true }, { name: "Beta" }] }, timeout: 20_000 });
+		completed(run);
+		assert.doesNotMatch(partWith(run, REFUSAL).text, /limit reached|then retry/i);
 	});
 
 	test("more subagents than OMP keeps on its main thread all report back", async (t) => {

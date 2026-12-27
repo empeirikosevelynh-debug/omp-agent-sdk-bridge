@@ -222,8 +222,8 @@ after(async () => {
 /**
  * Runs OMP once in a throwaway home and git project, and resolves when it exits.
  * `prompt` is typed at the start. With `typed`, OMP stays open like its terminal UI, and each
- * entry ({ on, text }) is typed during the turn, once `on` happened: a tool name (that tool
- * started) or "<subagent> done".
+ * entry ({ on, text }) is typed once `on` happened: a tool name (that tool started), "<subagent> done",
+ * "text" (a reply has shown its first words) or "turn 1 over". Without `text`, it is the Esc key.
  * With `sideQuestions`, every agent asks one of OMP's side questions whenever it runs a command, once while it thinks
  * after that, once while it writes its report, and after its turn.
  * `config` is OMP's config.yml, `env` is added to the child's otherwise bare environment.
@@ -304,6 +304,7 @@ function rpcDriver(prompt, typed) {
 	return (child, log) => {
 		const pending = [...typed];
 		const seen = new Set();
+		let turns = 0;
 		let closing;
 		const send = (command) => child.stdin.write(`${JSON.stringify(command)}\n`);
 		const happened = (name) => {
@@ -311,7 +312,7 @@ function rpcDriver(prompt, typed) {
 			while (pending.length && seen.has(pending[0].on)) {
 				const { text } = pending.shift();
 				// Leaves OMP a moment to park the tool call or queue the result.
-				setTimeout(send, 300, { type: "prompt", message: text, streamingBehavior: "steer" });
+				setTimeout(send, 300, text ? { type: "prompt", message: text, streamingBehavior: "steer" } : { type: "abort" });
 			}
 		};
 		createInterface({ input: child.stdout }).on("line", (line) => {
@@ -323,7 +324,9 @@ function rpcDriver(prompt, typed) {
 			}
 			if (event.type === "tool_execution_start") happened(event.toolName);
 			if (event.type === "subagent_lifecycle" && event.payload.status !== "started") happened(`${event.payload.id} done`);
+			if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") happened("text");
 			if (event.type === "agent_start") clearTimeout(closing);
+			if (event.type === "agent_end") happened(`turn ${++turns} over`);
 			// A background result can still start a turn just after this one settled.
 			if (event.type === "session_settled" && !pending.length) closing = setTimeout(() => child.stdin.end(), 1500);
 			if (event.type === "message_end" && event.message?.role === "assistant") {

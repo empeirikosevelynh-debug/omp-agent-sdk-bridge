@@ -21,12 +21,12 @@ import { clearStreamingPartialJson, getStreamingPartialJson, kStreamingLastParse
 import { createSession, deleteSession, getClaudeDir, repairToolPairing, type Session } from "cc-session-io";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { setTimeout as wait } from "node:timers/promises";
-import { appendToSession, extendCleanSession as _extendCleanSession, requestEnd, sessionFileBytes, sessionFileHasEntry, sessionPath, writeNewMirror, type ToolRound } from "./session-extend.js";
+import { appendToSession, extendCleanSession as _extendCleanSession, requestEnd, sessionFileBytes, sessionFileHasEntry, sessionPath, writeNewMirror } from "./session-extend.js";
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
 import { dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
 import { createHash, randomUUID } from "crypto";
-import { PROVIDER_ID, messageContentToText, convertPiMessages, isInvisibleReply, isProtectedThinking, thinkingRewriteAt } from "./convert.js";
+import { PROVIDER_ID, messageContentToText, convertPiMessages, isInvisibleReply, isProtectedThinking } from "./convert.js";
 import { buildVariantModels, buildModels, parseVariantId, type ClaudeCodeRuntimeModel, type LongContextSettings, resolveModel, resolveRuntime, TWO_HUNDRED_K_CONTEXT } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
@@ -307,15 +307,14 @@ interface SessionState {
 	// Byte length of the leading part of CC's JSONL that mirrors OMP's
 	// priors[0..cleanCursor) exactly as CC itself wrote it: measured when a query
 	// starts, so it stays valid after that query is aborted or fails. A rebuild
-	// keeps these bytes verbatim, plus CC's records through the newest tool round
-	// of the query it has written (toolRounds), and converts only what follows.
+	// keeps these bytes verbatim, plus CC's records through the query's latest
+	// answered request (request), and converts only what follows.
 	// Rebuilding from OMP's history alone can't reproduce the records CC adds on
 	// its own (resume placeholders, environment/date/output-style attachments) or
 	// its record format, so the rebuilt request diverged and every cached message
 	// after the divergence had to be written again. Unset after a history rewrite.
 	cleanBytes?: number;
 	cleanCursor?: number;
-	toolRounds?: ToolRound[];
 	// Set when a query completed: the whole file is clean, including the final
 	// assistant message that OMP's next context carries after `cursor`.
 	completed?: boolean;
@@ -323,7 +322,8 @@ interface SessionState {
 	// so anything appended to the file after the turn stays out of the fork.
 	finalUuid?: string;
 	// The latest request that got a reply: the SDK's id of the message it ended with, how many of OMP's
-	// messages it held, and when its cache write is readable. A side question copies the file up to there.
+	// messages it held, and when its cache write is readable. A side question copies the file up to there,
+	// and a rebuild after an abort or a failure keeps it.
 	request?: { uuid: string; cursor: number; readableAt: number };
 }
 
@@ -481,10 +481,9 @@ function convertAndImportMessages(
 	messages: Context["messages"],
 	customToolNameToSdk?: Map<string, string>,
 	modelId?: string,
-	rewriteAt?: number,
 ): void {
 	const { anthropicMessages, sanitizedIds } = convertPiMessages(messages, {
-		customToolNameToSdk, retainedToolIds: retainedToolIds(session), modelId, rewriteAt,
+		customToolNameToSdk, retainedToolIds: retainedToolIds(session), modelId,
 	});
 
 	debug(`convertAndImportMessages: ${messages.length} pi msgs → ${anthropicMessages.length} anthropic msgs`);
@@ -1231,7 +1230,7 @@ function syncSharedSession(
 	const slot = sessionSlot(key);
 	if (slot.s && slot.s.cwd !== cwd) slot.s = null;
 	if (slot.s && !replaceActiveQuery && hasDiverged(slot.s, priorMessages.length, history)) {
-		slot.s = { ...slot.s, needsRebuild: true, cleanBytes: undefined, cleanCursor: undefined, toolRounds: undefined, completed: false };
+		slot.s = { ...slot.s, needsRebuild: true, cleanBytes: undefined, cleanCursor: undefined, completed: false };
 		noteRewrittenHistory(key);
 	}
 	let bytes: number | undefined;
@@ -1239,7 +1238,7 @@ function syncSharedSession(
 		bytes = sessionFileBytes(slot.s.sessionId, cwd);
 		if (bytes === undefined) {
 			// Keep an interrupted ID so clean-start recovery still rotates it.
-			slot.s = { ...slot.s, needsRebuild: true, completed: false, cleanBytes: undefined, cleanCursor: undefined, toolRounds: undefined };
+			slot.s = { ...slot.s, needsRebuild: true, completed: false, cleanBytes: undefined, cleanCursor: undefined };
 		}
 	}
 
@@ -1257,7 +1256,7 @@ function syncSharedSession(
 		if (missed.length === 0 || trailingAssistantOnly) {
 			slot.s = {
 				...slot.s, cursor: priorMessages.length, cwd, history, finalAssistant: undefined, finalUuid: undefined, finalAssistantAlt: undefined,
-				cleanBytes: bytes, cleanCursor: priorMessages.length, toolRounds: undefined, completed: false,
+				cleanBytes: bytes, cleanCursor: priorMessages.length, completed: false,
 			};
 			debug(`Case 3: ${trailingAssistantOnly ? "advanced cursor past trailing assistant, " : ""}resuming session ${slot.s.sessionId.slice(0, 8)}, cursor=${slot.s.cursor}`);
 			debug(`syncResult: path=reuse sessionId=${slot.s.sessionId} cursor=${slot.s.cursor}`);
@@ -1343,30 +1342,21 @@ function extendCleanSession(
 ): SyncResult | undefined {
 	const state = slot.s;
 	if (!state) return undefined;
+	// Usable only while the prior messages start with everything it held.
+	const request = state.request && historyMatches(state.history, history.slice(0, priorMessages.length), state.request.cursor) ? state.request : undefined;
 	try {
-		const result = _extendCleanSession(state, priorMessages, cwd, (session, tail, answeredResults = []) => {
-			if (!tail.length) return;
-			let rewriteAt = -Infinity;
-			const tailSet = new Set<unknown>(tail);
-			for (const msg of priorMessages) {
-				if (tailSet.has(msg)) continue;
-				const marker = thinkingRewriteAt(msg);
-				if (marker !== undefined) rewriteAt = Math.max(rewriteAt, marker);
-			}
-			for (const msg of answeredResults) {
-				const marker = thinkingRewriteAt(msg);
-				if (marker !== undefined) rewriteAt = Math.max(rewriteAt, marker);
-			}
-			convertAndImportMessages(session, tail, customToolNameToSdk, modelId, rewriteAt);
-		});
+		const result = _extendCleanSession({ ...state, request }, priorMessages, cwd, modelId, (session, tail, answersRequest) =>
+			// Only the reply to a kept request follows what it was signed over. Later ones follow converted messages.
+			convertAndImportMessages(session, withoutSignedThinking(tail, answersRequest ? 1 : 0), customToolNameToSdk, modelId));
 		if (!result) return undefined;
-		verifyWrittenSession(sessionPath(result.sessionId, cwd), result.sessionId, result.totalRecords, cwd);
-		slot.s = { sessionId: result.sessionId, cursor: priorMessages.length, cwd, history, cleanBytes: result.cleanBytes, cleanCursor: priorMessages.length };
-		if (result.sessionId !== state.sessionId) removeMirror(state.sessionId, cwd);
+		const { sessionId, resumeAt } = result;
+		verifyWrittenSession(sessionPath(sessionId, cwd), sessionId, result.totalRecords, cwd);
+		slot.s = { sessionId, cursor: priorMessages.length, cwd, history, cleanBytes: result.cleanBytes, cleanCursor: priorMessages.length, request };
+		if (sessionId !== state.sessionId) removeMirror(state.sessionId, cwd);
 		const { lastCalls, rolledBackSessions } = bridgeSession();
 		if (lastCalls.has(sessionKey) && (!state.completed || state.needsRebuild)) rolledBackSessions.set(sessionKey, result.convertedMessages);
-		debug(`syncResult: path=extend sessionId=${result.sessionId.slice(0, 8)} kept=${result.keptRecords} records, converted ${result.convertedMessages} msgs${result.sessionId !== state.sessionId ? ` (rotated from ${state.sessionId.slice(0, 8)})` : ""}`);
-		return { sessionId: result.sessionId, path: "extend" };
+		debug(`syncResult: path=extend sessionId=${sessionId.slice(0, 8)} kept=${result.keptRecords} records, converted ${result.convertedMessages} msgs${sessionId !== state.sessionId ? ` (rotated from ${state.sessionId.slice(0, 8)})` : ""}`);
+		return { sessionId, path: "extend", resumeAt };
 	} catch (e) {
 		debug("extendCleanSession failed, falling back to a full rebuild");
 		return undefined;
@@ -1386,14 +1376,15 @@ async function copyLatestRequest(parent: SessionState, history: readonly string[
 	if (!request || parent.cwd !== cwd || !historyMatches(parent.history, history, request.cursor)) return undefined;
 	const { uuid, cursor, readableAt } = request;
 	try {
-		let end = requestEnd(sessionId, cwd, uuid);
+		const findEnd = () => requestEnd(readFileSync(sessionPath(sessionId, cwd)), uuid);
+		let end = findEnd();
 		// Claude Code writes its entries a moment after it reports them.
-		for (let tries = 0; end === undefined && tries < 10; tries++) {
+		for (let tries = 0; !end && tries < 10; tries++) {
 			await wait(50);
-			end = requestEnd(sessionId, cwd, uuid);
+			end = findEnd();
 		}
-		if (end !== undefined) {
-			const copy = await forkSession(sessionId, { dir: cwd, upToMessageId: end });
+		if (end) {
+			const copy = await forkSession(sessionId, { dir: cwd, upToMessageId: end.uuid });
 			// Like tool results, a question must not outrun a large cache write (cache-settle.ts).
 			const heldMs = Math.max(0, readableAt - Date.now());
 			if (heldMs) await wait(heldMs, undefined, { signal }).catch(() => {});
@@ -1421,7 +1412,7 @@ function adoptCopy(
 	// The first reply answers the copied request, so its signed thinking still fits. Later ones follow converted messages.
 	const tail = withoutSignedThinking(priorMessages, cursor + 1).slice(cursor);
 	try {
-		const resumeAt = appendToSession(sessionId, cwd, modelId, (session) => convertAndImportMessages(session, tail, customToolNameToSdk, modelId));
+		const { resumeAt } = appendToSession(sessionId, cwd, modelId, (session) => convertAndImportMessages(session, tail, customToolNameToSdk, modelId));
 		const slot = sessionSlot(key);
 		if (slot.s) {
 			removeMirror(slot.s.sessionId, slot.s.cwd);
@@ -1450,22 +1441,6 @@ function removeMirror(sessionId: string, cwd: string): void {
 			try { deleteSession(sessionId, cwd, configDir); } catch { debug(`could not remove temporary mirror ${sessionId.slice(0, 8)}`); }
 		}, 100).unref();
 	}
-}
-
-/**
- * Note a tool round of the running query, so a rollback after an abort can keep
- * Claude Code's records through it: see latestRoundOnDisk. Claude Code may not
- * have written the round's records yet, so the file is only read on rollback.
- */
-function recordToolRound(slot: SessionSlot, queryCtx: QueryContext, messages: Context["messages"], results: McpResult[]): void {
-	const state = slot.s;
-	if (!state || state.sessionId !== queryCtx.mirrorSessionId || state.needsRebuild || state.completed) return;
-	if (state.cleanBytes === undefined || state.cleanCursor === undefined) return;
-	let cursor = messages.length;
-	while (cursor > 0 && messages[cursor - 1].role !== "assistant") cursor--;
-	const toolUseIds = results.map((r) => r.toolCallId).filter((id): id is string => Boolean(id));
-	if (cursor <= state.cleanCursor || toolUseIds.length === 0) return;
-	slot.s = { ...state, toolRounds: [...(state.toolRounds ?? []), { cursor, toolUseIds }] };
 }
 
 // @internal
@@ -1703,6 +1678,11 @@ function responseText(c: QueryContext): string {
 		if (block.type === "text") text += block.text;
 	}
 	return text;
+}
+
+/** Signed thinking only fits behind the messages it was signed over, and OMP's history doesn't have what Claude Code adds within a reply. */
+function canReplayThinking(c: QueryContext): boolean {
+	return c.responseStart === 0 && c.replacementPrefix === undefined;
 }
 
 function dropResponseProtectedThinking(c: QueryContext): void {
@@ -1952,7 +1932,7 @@ function processStreamEvent(
 			c.currentPiStream!.push({ type: "thinking_start", contentIndex: c.turnBlocks.length - 1, partial: c.turnOutput });
 		} else if (event.content_block?.type === "redacted_thinking") {
 			// The start frame contains the whole opaque block; there is no UI delta.
-			c.turnBlocks.push({ type: "redactedThinking", data: event.content_block.data });
+			if (canReplayThinking(c)) c.turnBlocks.push({ type: "redactedThinking", data: event.content_block.data });
 		} else if (event.content_block?.type === "tool_use") {
 			const name = customToolNameToPi.get(event.content_block.name);
 			if (!name) return;
@@ -1994,7 +1974,7 @@ function processStreamEvent(
 			}
 			c.currentPiStream!.push({ type: "toolcall_delta", contentIndex: index, delta: event.delta.partial_json, partial: c.turnOutput });
 		} else if (event.delta?.type === "signature_delta" && block.type === "thinking") {
-			block.thinkingSignature = (block.thinkingSignature ?? "") + event.delta.signature;
+			if (canReplayThinking(c)) block.thinkingSignature = (block.thinkingSignature ?? "") + event.delta.signature;
 		} else {
 			debug("processStreamEvent: unhandled content_block_delta type", event.delta?.type);
 		}
@@ -2114,14 +2094,14 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
 			ensureTurnStarted(c);
 			c.turnBlocks.push({
 				type: "thinking", thinking: block.thinking ?? "",
-				...(c.replacementPrefix === undefined ? { thinkingSignature: block.signature } : {}),
+				...(canReplayThinking(c) ? { thinkingSignature: block.signature } : {}),
 			});
 			const idx = c.turnBlocks.length - 1;
 			c.currentPiStream?.push({ type: "thinking_start", contentIndex: idx, partial: c.turnOutput });
 			if (block.thinking) c.currentPiStream?.push({ type: "thinking_delta", contentIndex: idx, delta: block.thinking, partial: c.turnOutput });
 			c.currentPiStream?.push({ type: "thinking_end", contentIndex: idx, content: block.thinking ?? "", partial: c.turnOutput });
 		} else if (block.type === "redacted_thinking") {
-			if (c.replacementPrefix !== undefined) continue;
+			if (!canReplayThinking(c)) continue;
 			ensureTurnStarted(c);
 			c.turnBlocks.push({ type: "redactedThinking", data: block.data });
 		} else if (block.type === "tool_use") {
@@ -2199,9 +2179,10 @@ async function consumeQuery(
 	let requestUuid: string | undefined;
 	const noteRequest = () => {
 		const mirror = sessionSlot(queryCtx.sessionKey ?? DEFAULT_SESSION_KEY).s;
-		// While a message waits, or in a second turn of the query, OMP's history can be ahead of the request.
+		// While a message waits, or in a second turn of the query, OMP's history can be ahead of the request. Once OMP has
+		// part of the reply, Claude Code asks for the rest of it, with words of its own that OMP's history doesn't have.
 		if (!requestUuid || turnOver || queryCtx.pendingSteerUuids.size || queryCtx.deferredUserMessages.length ||
-			mirror?.sessionId !== queryCtx.mirrorSessionId) return;
+			queryCtx.turnBlocks.length || mirror?.sessionId !== queryCtx.mirrorSessionId) return;
 		mirror.request = { uuid: requestUuid, cursor: queryCtx.history.length, readableAt: queryCtx.cacheReadableAt };
 	};
 
@@ -2675,7 +2656,6 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 			failTurn(resultCtx, sessionKey, errorMessage(error));
 		});
 		if (slot.s && slot.s.sessionId === resultCtx.mirrorSessionId) slot.s = { ...slot.s, cursor: history.length, history };
-		recordToolRound(slot, resultCtx, context.messages, allResults);
 		resultCtx.history = history;
 		resultCtx.lastRequestMessage = lastMsg;
 		return stream;
@@ -2887,7 +2867,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	};
 	if (freshSessionId) {
 		const previous = slot.s;
-		slot.s = { sessionId: freshSessionId, cursor: 0, cwd, history };
+		slot.s = { sessionId: freshSessionId, cursor: 0, cwd, history, cleanBytes: 0, cleanCursor: 0 };
 		if (!replacement && previous && previous.sessionId !== freshSessionId) removeMirror(previous.sessionId, previous.cwd);
 	}
 	const epoch = owner.epoch;
@@ -3179,7 +3159,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 			if (canWarm && mirror?.completed && !mirror.needsRebuild && lastRequestMessage && warmRevision === owner.warmRevision &&
 				resolvePromptCacheTier(model, options) !== undefined) {
 				// Do not retain the child environment or live MCP handlers in a recipe.
-				const { env: _env, resume: _resume, sessionId: _id, mcpServers: _mcp, stderr: _stderr,
+				const { env: _env, resume: _resume, resumeSessionAt: _at, sessionId: _id, mcpServers: _mcp, stderr: _stderr,
 					debug: _debug, debugFile: _file, extraArgs: _args, ...base } = queryOptions;
 				owner.warmRecipe = { sessionKey, model: model.id, maxTokens, mirror, lastMessage: lastRequestMessage,
 					requestLength: queryCtx.history.length, mcpTools: noTools ? [] : mcpTools,
@@ -3574,7 +3554,6 @@ export default async function (pi: ExtensionAPI) {
 				forceRotate: state.forceRotate || rotatedMirrors.has(state.sessionId),
 				cleanBytes: undefined,
 				cleanCursor: undefined,
-				toolRounds: undefined,
 				completed: false,
 			});
 		}

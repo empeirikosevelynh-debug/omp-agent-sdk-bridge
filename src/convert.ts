@@ -86,13 +86,12 @@ interface ReplayOptions {
 	customToolNameToSdk?: Map<string, string>;
 	retainedToolIds?: Iterable<string>;
 	modelId?: string;
-	rewriteAt?: number;
 }
 
 /** Convert OMP message array to Anthropic API format. */
 export function convertPiMessages(
 	messages: PiMessage[],
-	{ customToolNameToSdk, retainedToolIds, modelId, rewriteAt = -Infinity }: ReplayOptions = {},
+	{ customToolNameToSdk, retainedToolIds, modelId }: ReplayOptions = {},
 ): { anthropicMessages: SessionMessage[]; sanitizedIds: Map<string, string> } {
 	const anthropicMessages: SessionMessage[] = [];
 	const sanitizedIds = new Map<string, string>();
@@ -114,6 +113,7 @@ export function convertPiMessages(
 		sanitizedIds.set(id, candidate);
 		return candidate;
 	};
+	let rewriteAt = -Infinity;
 	let afterAssistant = 0;
 	let toolResults: ToolResultBlock[] | undefined;
 	const replayModel = modelId?.replace(/\[1m\]$/, "");

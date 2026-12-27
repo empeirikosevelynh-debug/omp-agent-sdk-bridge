@@ -166,6 +166,24 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 		}
 	});
 
+	test("after Esc, the next message starts with the latest request that got a reply, word for word", async (t) => {
+		const run = await runOmp(t, {
+			prompt, plan: { thinks: 100, first: [todo, bash("sleep 20")], tasks: [{ name: "Alpha" }], cut: { before: "-COMPLETE", pause: 5000 } },
+			typed: [{ on: "bash" }, { on: "turn 1 over", text: "GO-ON after a command" }, { on: "text" }, { on: "turn 2 over", text: "GO-ON after half a reply" }],
+		});
+		completed(run);
+		for (const [text, added] of [
+			["GO-ON after a command", ["assistant thinking", "assistant tool_use", "user tool_result", "user text"]],
+			["GO-ON after half a reply", ["assistant text", "user text"]],
+		]) {
+			const next = run.main.findIndex((request) => conversation(request).includes(text));
+			const start = promptBlocks(run.main[next - 1]);
+			const rest = promptBlocks(run.main[next]);
+			assert.deepEqual(rest.splice(0, start.length), start, text);
+			assert.deepEqual(rest.map((block) => `${block.role} ${block.type}`), added, text);
+		}
+	});
+
 	test("isolated subagents leave the main conversation running", async (t) => {
 		const run = await runOmp(t, { prompt, config: "task:\n  isolation:\n    enabled: true\n", plan: { tasks: [{ name: "Alpha", isolated: true }] } });
 		completed(run);

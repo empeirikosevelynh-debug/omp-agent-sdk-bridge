@@ -1662,12 +1662,13 @@ function noteServedModel(output: AssistantMessage, id: string | undefined): void
  */
 function keepBlocks(c: QueryContext, keep: (block: any, index: number) => boolean): void {
 	const partial = c.turnOutput!;
-	const before = c.turnBlocks.length;
-	partial.content = c.turnBlocks.filter(keep);
+	const kept = c.turnBlocks.filter(keep);
+	const changed = kept.length !== c.turnBlocks.length;
+	partial.content = kept;
 	const stream = c.currentPiStream;
-	if (partial.content.length === before || !c.turnStarted || !stream) return;
+	if (!changed || !c.turnStarted || !stream) return;
 	stream.push({ type: "start", partial });
-	for (const [contentIndex, block] of c.turnBlocks.entries()) {
+	for (const [contentIndex, block] of kept.entries()) {
 		const open = block.index !== undefined;
 		if (block.type === "text") {
 			stream.push({ type: "text_start", contentIndex, partial });

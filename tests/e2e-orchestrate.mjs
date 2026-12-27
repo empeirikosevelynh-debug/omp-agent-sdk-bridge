@@ -33,7 +33,7 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 		for (const request of run.requests) assert.match(request.userAgent, /client-app\/omp-agent-sdk-bridge\//);
 	});
 
-	test("Claude reads the whole `task` description", { todo: "Claude Code cuts tool descriptions at 4,096 characters" }, async (t) => {
+	test("Claude reads the whole `task` description", async (t) => {
 		const run = await runOmp(t, { prompt, plan: { tasks: [{ name: "Alpha" }] } });
 		completed(run);
 		const { description } = toolNamed(run.main[0], "task");
@@ -49,7 +49,7 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 		assert.ok(!systemText(run.main[0]).includes("⁂ Role"), "the main agent has no subagent block");
 	});
 
-	test("a long stretch of silent work gets no text that OMP didn't write", { todo: "Claude Code asks Claude to keep the user updated, which OMP's notice forbids" }, async (t) => {
+	test("a long stretch of silent work gets no text that OMP didn't write", async (t) => {
 		const steps = Array.from({ length: 7 }, (_, i) => bash(`echo step ${i}`));
 		const run = await runOmp(t, { prompt, typed: [], plan: { first: steps, tasks: [{ name: "Alpha" }] } });
 		completed(run);
@@ -88,7 +88,7 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 		assert.ok(text.includes(NOTICE) && text.indexOf(NOTICE) < text.indexOf("BUILD-NOW"));
 	});
 
-	test("a long `wait` stays in the turn when background tasks are switched on", { todo: "Claude Code moves the call to the background and withdraws it" }, async (t) => {
+	test("a long `wait` stays in the turn when background tasks are switched on", async (t) => {
 		const run = await runOmp(t, {
 			prompt, plan: { tasks: [{ name: "Alpha", delay: 5000 }] },
 			env: { CLAUDE_AUTO_BACKGROUND_TASKS: "1", CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS: "2000" },

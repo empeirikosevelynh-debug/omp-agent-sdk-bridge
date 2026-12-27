@@ -37,7 +37,7 @@ import { makePromptStream, userMessage } from "./prompt-stream.js";
 import { loadConfig, type Config, type ForwardSettings } from "./config.js";
 import { composeAppend, extractOmpPromptParts, isAgentPrompt } from "./omp-prompt.js";
 import { ensurePersonaStyle, type PersonaStyle } from "./persona-style.js";
-import { authRouteNotice, ccChildEnv, checkBillingRoute, outputTokenLimit, promptCacheSeconds } from "./child-env.js";
+import { authRouteNotice, ccChildEnv, checkBillingRoute, outputTokenLimit, promptCacheSeconds, type ChildEnvOptions } from "./child-env.js";
 import { planThinking, type ThinkingModel, type ThinkingPlan } from "./effort.js";
 import { askClaudeToolPolicy, resolveAskClaudeMode, type AskClaudeMode } from "./askclaude-tools.js";
 import { jsonSchemaToZodSchema } from "./typebox-to-zod.js";
@@ -155,11 +155,11 @@ function runtimeForModel(model: { id: string }, { models, longContext }: Provide
 	return resolveRuntime(model.id, longContext, catalogWindow);
 }
 
-function childEnv(runtime: ClaudeCodeRuntimeModel | undefined, maxOutputTokens?: number): NodeJS.ProcessEnv {
+function childEnv(runtime: ClaudeCodeRuntimeModel | undefined, opts: Pick<ChildEnvOptions, "maxOutputTokens" | "conversation"> = {}): NodeJS.ProcessEnv {
 	const { settings } = bridgeSession().provider;
 	return ccChildEnv({
-		billing: settings.billing, clientApp: CLIENT_APP, promptCacheTtl: settings.promptCacheTtl,
-		disableOneMContext: runtime?.servedWindow === TWO_HUNDRED_K_CONTEXT, maxOutputTokens,
+		...opts, billing: settings.billing, clientApp: CLIENT_APP, promptCacheTtl: settings.promptCacheTtl,
+		disableOneMContext: runtime?.servedWindow === TWO_HUNDRED_K_CONTEXT, userMcpServers: settings.strictMcpConfig === false,
 	});
 }
 
@@ -230,7 +230,10 @@ function claudeSettings(opts: { gitInstructions?: boolean; outputStyle?: string;
 	return {
 		claudeMdExcludes: CLAUDE_MD_EXCLUDES,
 		// User settings can override inherited environment variables.
-		...(opts.maxTokens === undefined ? {} : { env: { CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(opts.maxTokens) } }),
+		env: {
+			CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS: "0",
+			...(opts.maxTokens === undefined ? {} : { CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(opts.maxTokens) }),
+		},
 		autoMemoryEnabled: providerSettings.autoMemoryEnabled ?? false,
 		...(providerSettings.claudeHooks ? {} : { disableAllHooks: true }),
 		...(opts.outputStyle ? { outputStyle: opts.outputStyle } : providerSettings.claudeOutputStyle ? {} : { outputStyle: "default" }),
@@ -684,7 +687,7 @@ async function runCacheWarm(
 			prompt: "Prompt-cache refresh sent automatically by the OMP bridge. No reply is needed.",
 			options: {
 				...recipe.options,
-				env: childEnv(runtimeForModel(model, owner.provider), recipe.maxTokens),
+				env: childEnv(runtimeForModel(model, owner.provider), { maxOutputTokens: recipe.maxTokens, conversation: true }),
 				mcpServers: buildMcpServers(recipe.mcpTools, toolContext),
 				hooks: denyToolHooks,
 				resume: recipe.mirror.sessionId,
@@ -819,7 +822,7 @@ async function runOneShot(
 			prompt: typeof prompt === "string" ? prompt : (async function* () { yield userMessage(prompt); })(),
 			options: {
 				cwd,
-				env: childEnv(runtime, maxTokens),
+				env: childEnv(runtime, { maxOutputTokens: maxTokens }),
 				tools: [],
 				includePartialMessages: true,
 				verbatimPrompts: true,
@@ -2460,7 +2463,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	let syncResult: SyncResult;
 	let env: NodeJS.ProcessEnv;
 	try {
-		env = childEnv(runtime, maxTokens);
+		env = childEnv(runtime, { maxOutputTokens: maxTokens, conversation: true });
 		if (persistent) {
 			let prior = start === context.messages.length ? context.messages : context.messages.slice(0, start);
 			if (snapshot) prior = withoutSignedThinking(prior, snapshot.unsignedFrom);

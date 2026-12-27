@@ -3,7 +3,7 @@
 // Each test states what the same run does when OMP talks to the API itself.
 
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { MAIN, REFUSAL, conversation, parts, runOmp, systemText, toolNamed } from "./e2e-harness.mjs";
@@ -15,8 +15,10 @@ const completed = (run) => {
 	assert.equal(run.code, 0, run.output);
 	assert.match(run.output, /ORCHESTRATION-COMPLETE/);
 };
-/** Twelve subagents: OMP runs up to eight at once on its main thread and hosts the others in worker threads. */
-const twelve = (hosted = {}) => Array.from({ length: 12 }, (_, i) => ({ name: `Worker${String.fromCharCode(65 + i)}`, ...(i < 8 ? {} : hosted) }));
+/** Twelve subagents, all busy at once: OMP runs eight on its main thread and hosts the others in worker threads, a few seconds later. */
+const twelve = (busy) => Array.from({ length: 12 }, (_, i) => ({ name: `Worker${String.fromCharCode(65 + i)}`, busy }));
+/** How often the main agent dispatched subagents. */
+const dispatches = (run) => parts(run.main.at(-1)).filter((part) => part.type === "tool_use" && part.text.includes("SHARED-CONTEXT")).length;
 /** The conversation part that carries `text`, in the first main request that has it. */
 const partWith = (run, text) => run.main.flatMap(parts).find((part) => part.type !== "tool_use" && part.text.includes(text));
 
@@ -49,7 +51,7 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 
 	test("a long stretch of silent work gets no text that OMP didn't write", { todo: "Claude Code asks Claude to keep the user updated, which OMP's notice forbids" }, async (t) => {
 		const steps = Array.from({ length: 7 }, (_, i) => bash(`echo step ${i}`));
-		const run = await runOmp(t, { prompt, plan: { first: steps, tasks: [{ name: "Alpha" }] } });
+		const run = await runOmp(t, { prompt, typed: [], plan: { first: steps, tasks: [{ name: "Alpha" }] } });
 		completed(run);
 		const sinceThePrompt = parts(run.main[steps.length]).slice(parts(run.main[0]).length);
 		assert.deepEqual(sinceThePrompt.filter((part) => part.type === "text"), []);
@@ -108,14 +110,37 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 	});
 
 	test("more subagents than OMP keeps on its main thread all report back", async (t) => {
-		completed(await runOmp(t, { prompt, plan: { tasks: twelve() }, timeout: 90_000 }));
+		completed(await runOmp(t, { prompt, plan: { tasks: twelve(2) }, timeout: 90_000 }));
 	});
 
 	test("each of them answers a message sent after its result", { todo: "the ones in worker threads can't continue their conversation" }, async (t) => {
-		completed(await runOmp(t, { prompt, plan: { tasks: twelve(), followUp: true }, timeout: 90_000 }));
+		completed(await runOmp(t, { prompt, plan: { tasks: twelve(2), followUp: true }, timeout: 90_000 }));
 	});
 
 	test("a second wave leaves the busy subagents of the first one running", { todo: "a new subagent registers the provider again, and the ones in worker threads lose their open tool call" }, async (t) => {
-		completed(await runOmp(t, { prompt, plan: { tasks: twelve({ busy: 8 }), second: [{ name: "Late" }] }, timeout: 90_000 }));
+		completed(await runOmp(t, { prompt, plan: { tasks: twelve(8), second: { after: 8, tasks: [{ name: "Late" }] } }, timeout: 90_000 }));
 	});
+
+	test("a reply that breaks off after its `task` call goes on from there", { todo: "the turn waits forever" }, async (t) => {
+		const run = await runOmp(t, { prompt, plan: { remark: "Dispatched, and now I wait.", cut: { before: ", and now" }, tasks: [{ name: "Alpha" }] }, timeout: 25_000 });
+		completed(run);
+		assert.equal(dispatches(run), 1);
+	});
+
+	test("so does a subagent's", { todo: "the subagent never finishes" }, async (t) => {
+		const run = await runOmp(t, { prompt, plan: { cut: { before: ", so I am" }, tasks: [{ name: "Alpha", remark: "Written, so I am done." }, { name: "Beta" }] }, timeout: 25_000 });
+		completed(run);
+		assert.ok(existsSync(join(run.project, "alpha.txt")));
+	});
+
+	for (const [how, error] of [["a lost connection", false], ["an overloaded API", true]]) {
+		test(`a command cut short by ${how} never runs as it stands, and Claude is asked again`, { todo: "OMP runs the half-written command" }, async (t) => {
+			const run = await runOmp(t, {
+				prompt, plan: { first: [bash("echo HALF >> ran.txt; echo WHOLE >> ran.txt")], cut: { before: "; echo WHOLE", error }, tasks: [{ name: "Alpha" }] },
+				timeout: 25_000,
+			});
+			completed(run);
+			assert.equal(readFileSync(join(run.project, "ran.txt"), "utf8"), "HALF\nWHOLE\n");
+		});
+	}
 });

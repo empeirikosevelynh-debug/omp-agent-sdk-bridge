@@ -44,6 +44,8 @@ export function agentOf(request) {
 export const REFUSAL = "Third-party apps now draw from your extra usage, not your plan limits. Add more at claude.ai/settings/usage and keep going.";
 
 const say = (text) => ({ type: "text", text });
+/** A block's text the way it is streamed. */
+const wireText = (block) => block.type === "tool_use" ? JSON.stringify(block.input) : block.text;
 const call = (name, input) => ({ type: "tool_use", name: `mcp__custom-tools__${name}`, input });
 
 /**
@@ -51,8 +53,11 @@ const call = (name, input) => ({ type: "tool_use", name: `mcp__custom-tools__${n
  * result and says ORCHESTRATION-COMPLETE, and subagents that write one file each.
  * - plan.first: tool calls the main agent makes before it dispatches, one per reply
  * - plan.meanwhile: tool call it makes once while subagents run, instead of waiting
- * - plan.second: tasks it dispatches once the busy ones are busy and the others have reported
+ * - plan.second: { after, tasks }: tasks it dispatches once `after` results are in and the other subagents are busy
  * - plan.followUp: with every result in, it sends each subagent another message and waits for the answers
+ * - plan.remark, task.remark: text after the `task` call, or after the subagent's `write` call
+ * - plan.cut: { before, error }: the first reply with the text `before` breaks off there, because the connection
+ *   drops or, with `error`, because the API reports that it is overloaded
  * - task.delay: milliseconds the subagent's first reply takes
  * - task.busy: seconds the subagent spends in its first tool call
  * - task.ask: the subagent messages Main before it finishes
@@ -60,8 +65,10 @@ const call = (name, input) => ({ type: "tool_use", name: `mcp__custom-tools__${n
  */
 export function orchestrator(plan) {
 	const result = (task) => task.refused ? REFUSAL : `RESULT-${task.name}.`;
-	const allTasks = [...plan.tasks, ...(plan.second ?? [])];
+	const remark = (from) => from.remark ? [say(from.remark)] : [];
+	const allTasks = [...plan.tasks, ...(plan.second?.tasks ?? [])];
 	const busy = new Set();
+	let { cut } = plan;
 	const dispatch = (tasks) => ({ blocks: [call("task", {
 		context: "# Goal\nSHARED-CONTEXT for every subagent",
 		tasks: tasks.map((task) => ({
@@ -69,8 +76,8 @@ export function orchestrator(plan) {
 			...(task.isolated ? { isolated: true } : {}),
 			task: `# Target\n${task.name.toLowerCase()}.txt\n# Change\nSUBTASK-${task.name}\n# Acceptance\nfile exists; skip gates and formatters`,
 		})),
-	})] });
-	return (request) => {
+	}), ...remark(plan)] });
+	const reply = (request) => {
 		const agent = agentOf(request);
 		const text = conversation(request);
 		const calls = request.messages.flatMap((message) => blocksOf(message.content)).filter((block) => block.type === "tool_use");
@@ -83,8 +90,8 @@ export function orchestrator(plan) {
 			}
 			const heard = parts(request).filter((part) => part.type !== "tool_use").map((part) => part.text).join("\n");
 			if (plan.second && called("task").length < 2) {
-				const ready = plan.tasks.every((task) => task.busy ? busy.has(task.name) : heard.includes(result(task)));
-				if (ready || calls.length > 30) return dispatch(plan.second);
+				const ready = busy.size === plan.tasks.length && plan.tasks.filter((task) => heard.includes(result(task))).length >= plan.second.after;
+				if (ready || calls.length > 60) return dispatch(plan.second.tasks);
 				return { blocks: [call("bash", { command: "sleep 1" })] };
 			}
 			if (allTasks.every((task) => heard.includes(result(task)))) {
@@ -93,7 +100,7 @@ export function orchestrator(plan) {
 				if (!called("write").length) return { blocks: silent.map((task) => call("write", { path: `agent://${task.name}`, content: `FOLLOW-UP-${task.name}.` })) };
 			}
 			if (plan.meanwhile && !calls.some((block) => JSON.stringify(block.input) === JSON.stringify(plan.meanwhile.input))) return { blocks: [plan.meanwhile] };
-			return { blocks: [calls.length < 30 ? call("wait", {}) : say("GAVE-UP")] };
+			return { blocks: [calls.length < 90 ? call("wait", {}) : say("GAVE-UP")] };
 		}
 		const task = allTasks.find((candidate) => candidate.name === agent);
 		if (!task) return { blocks: [say("medium")] };
@@ -104,10 +111,17 @@ export function orchestrator(plan) {
 			return { blocks: [call("bash", { command: `sleep ${task.busy}` })] };
 		}
 		if (toolNamed(request, "write") && !calls.length) {
-			return { delay: task.delay, blocks: [call("write", { path: `${task.name.toLowerCase()}.txt`, content: `made by ${task.name}\n` })] };
+			return { delay: task.delay, blocks: [call("write", { path: `${task.name.toLowerCase()}.txt`, content: `made by ${task.name}\n` }), ...remark(task)] };
 		}
 		if (task.ask && called("write").length < 2) return { blocks: [call("write", { path: "agent://Main", content: `QUESTION-FROM-${task.name}` })] };
 		return { delay: calls.length ? 0 : task.delay, blocks: [say(result(task))] };
+	};
+	return (request) => {
+		const answer = reply(request);
+		if (!cut || !answer.blocks?.some((block) => wireText(block).includes(cut.before))) return answer;
+		const broken = { ...answer, cut };
+		cut = undefined;
+		return broken;
 	};
 }
 
@@ -124,7 +138,7 @@ async function mockApi(decide) {
 		if (req.url.includes("count_tokens")) return json(200, { input_tokens: 1000 });
 		const request = JSON.parse(Buffer.concat(chunks).toString("utf8"));
 		const id = requests.push({ ...request, userAgent: req.headers["user-agent"] ?? "" });
-		const { delay = 0, blocks, refusal } = decide(request);
+		const { delay = 0, blocks, refusal, cut } = decide(request);
 		if (refusal) return json(400, { type: "error", error: { type: "invalid_request_error", message: refusal } });
 		if (delay) await new Promise((resolve) => { setTimeout(resolve, delay); });
 		const content = blocks.map((block, i) => block.type === "tool_use" ? { ...block, id: `toolu_mock_${id}_${i}` } : block);
@@ -135,12 +149,22 @@ async function mockApi(decide) {
 		res.writeHead(200, { "content-type": "text/event-stream", "request-id": `req_mock_${id}` });
 		const send = (event) => res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
 		send({ type: "message_start", message });
-		content.forEach((block, index) => {
+		for (const [index, block] of content.entries()) {
 			const tool = block.type === "tool_use";
+			const text = wireText(block);
+			const end = cut ? text.indexOf(cut.before) : -1;
+			const sent = end < 0 ? text : text.slice(0, end);
 			send({ type: "content_block_start", index, content_block: tool ? { type: "tool_use", id: block.id, name: block.name, input: {} } : { type: "text", text: "" } });
-			send({ type: "content_block_delta", index, delta: tool ? { type: "input_json_delta", partial_json: JSON.stringify(block.input) } : { type: "text_delta", text: block.text } });
+			send({ type: "content_block_delta", index, delta: tool ? { type: "input_json_delta", partial_json: sent } : { type: "text_delta", text: sent } });
+			if (end >= 0) {
+				// What was sent has to arrive before the connection goes.
+				await new Promise((resolve) => { setTimeout(resolve, 300); });
+				if (!cut.error) return req.socket.destroy();
+				send({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } });
+				return res.end();
+			}
 			send({ type: "content_block_stop", index });
-		});
+		}
 		send({ type: "message_delta", delta: { stop_reason: stop, stop_sequence: null }, usage: { output_tokens: 20 } });
 		send({ type: "message_stop" });
 		res.end();
@@ -153,12 +177,12 @@ async function mockApi(decide) {
 
 /**
  * Runs OMP once in a throwaway home and git project, and resolves when it exits.
- * `prompt` is typed at the start. Each entry of `typed` ({ on, text }) is typed the way the
- * terminal UI sends input during a turn, once `on` happened: a tool name (that tool started)
- * or "<subagent> done".
+ * `prompt` is typed at the start. With `typed`, OMP stays open like its terminal UI, and each
+ * entry ({ on, text }) is typed during the turn, once `on` happened: a tool name (that tool
+ * started) or "<subagent> done".
  * `config` is OMP's config.yml, `env` is added to the child's otherwise bare environment.
  */
-export async function runOmp(t, { prompt, plan, typed = [], config = "", env = {}, timeout = 60_000 }) {
+export async function runOmp(t, { prompt, plan, typed, config = "", env = {}, timeout = 60_000 }) {
 	const home = mkdtempSync(join(tmpdir(), "ocb-e2e-"));
 	const api = await mockApi(orchestrator(plan));
 	t.after(() => { api.close(); rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 }); });
@@ -181,7 +205,7 @@ export async function runOmp(t, { prompt, plan, typed = [], config = "", env = {
 	await git("commit", "-qm", "init");
 
 	const args = [omp, "--approval-mode", "yolo", "-e", join(root, "src", "index.ts"), "--model", MODEL];
-	const { code, output } = typed.length
+	const { code, output } = typed
 		? await run("bun", [...args, "--mode", "rpc"], { cwd: project, env: childEnv, timeout, drive: rpcDriver(prompt, typed) })
 		: await run("bun", [...args, "-p", prompt], { cwd: project, env: childEnv, timeout });
 	const of = (agent) => api.requests.filter((request) => agentOf(request) === agent);

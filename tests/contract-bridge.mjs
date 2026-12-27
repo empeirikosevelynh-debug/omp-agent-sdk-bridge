@@ -305,8 +305,27 @@ console.log("ok   SDK block interleaving, replacement replies, and truncation pr
 	assert.equal(limited.errorMessage, "API Error: Rate limited");
 	assert.deepEqual(limited.content, []);
 	await new Promise(setImmediate);
+
+	// A text that broke off gets a stop event as well. Only the assistant message that comes before it shows that a
+	// block was complete. Claude Code asks again without the cut text, so Claude writes it anew and only the new one stays.
+	const text = (index, id, value, complete = true) => [
+		event({ type: "content_block_start", index, content_block: { type: "text", text: "" } }),
+		event({ type: "content_block_delta", index, delta: { type: "text_delta", text: value } }),
+		...(complete ? [{ type: "assistant", message: { id, content: [{ type: "text", text: value }] } }] : []),
+		event({ type: "content_block_stop", index }),
+	];
+	const report = "The check is in src/auth.ts.";
+	for (const [first, expected] of [
+		[text(0, "msg_text", "The check is in src/a", false), [report]],
+		[[...text(0, "msg_text", "Part one is done."), ...text(1, "msg_text", "The check is in src/a", false)], ["Part one is done.", report]],
+	]) {
+		messages = [start("msg_text"), ...first, stop, start("msg_anew"), ...text(0, "msg_anew", report),
+			event({ type: "message_delta", delta: { stop_reason: "end_turn" } }), stop, success(report)];
+		const whole = await streamSimple(model, context, { apiKey, sessionId: "broken-text", cwd: agentDir }).result();
+		assert.deepEqual(whole.content.map((block) => block.text), expected, whole.errorMessage);
+	}
 }
-console.log("ok   a reply that breaks off keeps its complete calls and drops the one that was cut");
+console.log("ok   a reply that breaks off keeps its complete parts and drops the one that was cut");
 
 {
 	const frame = event => ({ type: "stream_event", event });

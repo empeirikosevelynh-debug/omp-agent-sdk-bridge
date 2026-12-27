@@ -1838,8 +1838,11 @@ function processStreamEvent(
 		replaceRefusal(c);
 		noteServedModel(c.turnOutput, event.message?.model);
 		if (c.streamedResponse && !c.streamedStop) {
+			// Claude Code asks again with the blocks it has reported as complete. A text that broke off is not among
+			// them, though its block gets a stop event too, so Claude starts that text anew.
+			const cutOff = (block: { type: string }) => block.type === "text" && !c.blockUuids.has(block);
 			clearOpenBlockIndices(c);
-			keepBlocks(c, (block, index) => index < c.responseStart || (block.type !== "toolCall" && !isProtectedThinking(block)));
+			keepBlocks(c, (block, index) => index < c.responseStart || (block.type !== "toolCall" && !cutOff(block) && !isProtectedThinking(block)));
 		}
 		clearOpenBlockIndices(c);
 		c.responseStart = c.turnBlocks.length;

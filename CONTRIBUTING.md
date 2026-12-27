@@ -40,7 +40,7 @@ CLAUDE_BRIDGE_DEBUG=1 omp --list-models claude-bridge
 npm run typecheck
 npm test                 # unit tests
 npm run test:contract    # against OMP's real prompt builder (bun)
-npm run test:e2e         # real OMP and Claude Code against a local stand-in for the API, no login (bun and git, about a minute)
+npm run test:e2e         # real OMP and Claude Code against a local stand-in for the API, no login (bun and git, about two minutes)
 ```
 
 Please make sure these pass. CI runs them on Linux and Windows for every pull request.

@@ -23,6 +23,11 @@ function outboundBlock(block: ContentBlock): unknown {
 	}
 }
 
+/** Nothing of it is ever sent to Claude, and OMP keeps no block for text that was cut before its first character. */
+function isBlank(block: ContentBlock): boolean {
+	return block.type === "text" ? !block.text : block.type === "thinking" && !block.thinking && !block.thinkingSignature;
+}
+
 // Tool inputs are JSON objects: key order does not change the call, but array order does.
 function canonicalObjectKeys(_key: string, value: unknown): unknown {
 	if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
@@ -39,7 +44,7 @@ export function messageFingerprint(message: Message): string {
 	// OMP annotates retained blocks with display/timing metadata (e.g. tool-call
 	// intent/index, thinking duration stamped separately by stream wrappers).
 	// Hash only the fields that affect the next Claude request.
-	const content = Array.isArray(message.content) ? message.content.map(outboundBlock) : message.content;
+	const content = Array.isArray(message.content) ? message.content.filter((block) => !isBlank(block)).map(outboundBlock) : message.content;
 	hash.update(JSON.stringify([message.role, content], canonicalObjectKeys));
 	if (message.role === "toolResult") hash.update(JSON.stringify([message.toolCallId, message.isError]));
 	const rewriteAt = thinkingRewriteAt(message);

@@ -1717,6 +1717,8 @@ function retractBlocks(c: QueryContext, uuids: readonly string[]): void {
 
 /** OMP runs the complete calls of a broken reply only when the error says "stream read error". */
 const BROKEN_REPLY = "Stream read error: the connection was lost before Claude's reply was complete.";
+/** How OMP's own provider words a reply that broke off without a call to run. Only then does OMP go on from text that is already on the screen. */
+const BROKEN_STREAM = "Anthropic stream envelope error: stream ended before";
 
 /**
  * Hands the reply's tool calls to OMP. `broken`: the connection was lost mid-reply. Claude Code then keeps
@@ -1747,6 +1749,7 @@ function finishToolBatch(c: QueryContext, broken = false): void {
 		if (!c.turnToolCallIds.length) return;
 		// The stream ends here, so output now carries only what OMP should run, matching what it tells itself.
 		output.content = kept;
+		c.brokenBatch = true;
 		c.toolAssistant = messageFingerprint(output);
 		output.stopReason = "error";
 		output.errorMessage = BROKEN_REPLY;
@@ -2113,6 +2116,7 @@ async function consumeQuery(
 			meter.event(message.event);
 			if (message.event.type === "message_start") {
 				completed = false;
+				queryCtx.brokenBatch = false;
 				replyStarted(message.user_message_uuids);
 			}
 		}
@@ -2140,9 +2144,12 @@ async function consumeQuery(
 			continue;
 		}
 		if (message.type === "assistant" && !message.parent_tool_use_id) uncategorizedError = message.error === "unknown";
-		// Claude Code gave up on the reply that broke off. This text is about that, not a new reply; the result says it again.
+		// Claude Code's own words about a reply that broke off or never came, not a new reply. If that ends the turn, the result says them again.
 		if (message.type === "assistant" && !message.parent_tool_use_id && message.error &&
-			queryCtx.streamedResponse && !queryCtx.streamedStop) continue;
+			(uncategorizedError || queryCtx.brokenBatch || (queryCtx.streamedResponse && !queryCtx.streamedStop))) {
+			queryCtx.brokenBatch = false;
+			continue;
+		}
 		// Claude Code took in a steer: it no longer blocks closing the input.
 		if (message.type === "user" && "isReplay" in message && message.isReplay && message.uuid) {
 			if (queryCtx.pendingSteerUuids.delete(message.uuid)) completed = false;
@@ -2173,9 +2180,10 @@ async function consumeQuery(
 			if (isErrorResult(message) || (!moreInput && !memory)) queryCtx.promptStream?.end();
 			if (isErrorResult(message)) {
 				if (queryCtx.failedResponse !== "schema_enforcement_failed") {
-					// No category and no HTTP status: the reply's stream was empty or damaged. OMP asks again if the error says so.
-					const damaged = uncategorizedError && message.subtype === "success" && message.terminal_reason === "api_error" && message.api_error_status == null;
-					queryCtx.resultError = `${damaged ? "Stream read error: " : ""}${resultErrorText(message)}`;
+					// No category, and no HTTP status that rules out another try: the reply broke off or never came. OMP asks again if the error says so.
+					const damaged = uncategorizedError && message.subtype === "success" && message.terminal_reason === "api_error" &&
+						(message.api_error_status ?? 500) >= 500;
+					queryCtx.resultError = `${damaged ? `${BROKEN_STREAM} message_${queryCtx.streamedResponse ? "stop" : "start"}: ` : ""}${resultErrorText(message)}`;
 				}
 				debug(`consumeQuery: error result (${message.subtype})`);
 				break;

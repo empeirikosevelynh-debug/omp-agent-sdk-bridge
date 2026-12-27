@@ -174,6 +174,12 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 		assert.ok(existsSync(join(run.project, "alpha.txt")));
 	});
 
+	test("a text cut short by an overloaded API goes on where it stopped, once it is on the screen", async (t) => {
+		const run = await runOmp(t, { prompt, typed: [], plan: { cut: { before: "-COMPLETE", error: true }, tasks: [{ name: "Alpha" }] } });
+		completed(run);
+		assert.match(conversation(run.main.at(-1)), /\nORCHESTRATION\n[^]*Continue exactly where it stopped/, "OMP's own request to go on");
+	});
+
 	for (const [how, error] of [["a lost connection", false], ["an overloaded API", true]]) {
 		test(`a command cut short by ${how} never runs as it stands, and Claude is asked again`, async (t) => {
 			const run = await runOmp(t, {

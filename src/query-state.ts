@@ -50,6 +50,8 @@ export class QueryContext {
 	pendingToolCalls = new Map<string, PendingToolCall>();
 	pendingResults = new Map<string, McpResult>();
 	turnToolCallIds: string[] = [];
+	/** OMP runs the complete calls of a reply that broke off, and Claude Code's own words about the break are still to come. */
+	brokenBatch = false;
 	/** The tool round feeding this OMP stream, kept even after message_start. */
 	deliveredToolIds?: readonly string[];
 	rateLimitStop?: SDKRateLimitInfo;

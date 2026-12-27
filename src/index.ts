@@ -689,8 +689,10 @@ function readyWarmRecipe(owner: BridgeSession, model: Model<any>): WarmRecipe | 
 	const recipe = owner.warmRecipe;
 	const mirror = recipe && owner.sessions.get(recipe.sessionKey);
 	if (recipe?.model === model.id && !recipe.cancel && !owner.warmBlocked &&
-		mirror?.sessionId === recipe.query.mirrorSessionId && !mirror?.needsRebuild &&
-		(mirror?.completed || owner.activeQueryContexts.has(recipe.query))) return recipe;
+		mirror?.sessionId === recipe.query.mirrorSessionId &&
+		// After Esc in a reply, the next message goes on from the request that the reply answered.
+		(mirror?.needsRebuild ? mirror.request?.cursor === recipe.query.history.length
+			: mirror?.completed || owner.activeQueryContexts.has(recipe.query))) return recipe;
 	return undefined;
 }
 
@@ -705,8 +707,10 @@ function discardWarmRecipe(owner: BridgeSession): void {
  * ends with it. The copy keeps the tool catalog, system prompt and thinking settings, so the request reads the
  * conversation's prompt cache, but its tools are denied. It never writes to the conversation's own transcript.
  */
-function refreshOptions({ query: { mirrorSessionId, requestUuid, modelPlan }, mcpTools, personality, options }: WarmRecipe, model: Model<any>, oneToken: boolean): SdkOptions {
-	const end = requestUuid && requestEnd(readFileSync(sessionPath(mirrorSessionId!, options.cwd!)), requestUuid);
+function refreshOptions({ sessionKey, query: { mirrorSessionId, requestUuid, modelPlan }, mcpTools, personality, options }: WarmRecipe, model: Model<any>, oneToken: boolean): SdkOptions {
+	const { needsRebuild, request } = bridgeSession().sessions.get(sessionKey)!;
+	const uuid = needsRebuild ? request!.uuid : requestUuid;
+	const end = uuid && requestEnd(readFileSync(sessionPath(mirrorSessionId!, options.cwd!)), uuid);
 	if (!end) throw new Error("claude-bridge: the saved conversation holds no request yet that got a reply.");
 	// A different session can have pruned this content-addressed style.
 	// Never go on with a different system prompt if it can't be restored.

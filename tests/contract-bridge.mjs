@@ -88,6 +88,13 @@ const assistant = (text) => ({ type: "assistant", message: { content: [{ type: "
 /** The last message of a request, which Claude Code reports before the reply. */
 const asked = (uuid = "asked") => ({ type: "user", uuid, message: { role: "user", content: "test" } });
 const overage = { type: "rate_limit_event", rate_limit_info: { status: "allowed", rateLimitType: "five_hour", isUsingOverage: true } };
+const warmUsage = { type: "stream_event", event: { type: "message_start", message: { usage: {
+	input_tokens: 2, cache_read_input_tokens: 5000, cache_creation_input_tokens: 0, output_tokens: 1,
+} } } };
+const warmThinking = { type: "stream_event", event: {
+	type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" },
+} };
+const warmReply = [warmUsage, warmThinking, { type: "stream_event", event: { type: "message_stop" } }];
 const context = {
 	systemPrompt: ["<project-context>offline regression</project-context>"],
 	tools: [{ name: "read", description: "read", parameters: { type: "object", properties: {} } }],
@@ -2337,29 +2344,41 @@ console.log("ok   /btw follow-ups resume their mirror until the main conversatio
 			if (message.event?.type === "content_block_delta") return;
 		}
 	};
-	for (const [name, turn, expected] of [
+	/** The request that OMP can have sent again to keep it in the cache, if any. */
+	const refreshed = async (history, options) => {
+		const before = queries.length;
+		const refresh = await run(warmReply, { ...context, messages: history }, { ...options, maxTokens: 1, cacheReplay: true });
+		if (queries.length === before) return void assert.match(refresh.errorMessage, /no request was sent/);
+		assert.equal(refresh.stopReason, "stop", refresh.errorMessage);
+		const { resume, resumeSessionAt } = queries.at(-1).options;
+		const path = sessionPath(resume, cwd);
+		return said(path).slice(0, entriesOf(path).findIndex(({ uuid }) => uuid === resumeSessionAt) + 1);
+	};
+	const { runner: host, options: hosted } = await hostBinding(await bind(), SessionManager.create(cwd, join(agentDir, "journal-ended")));
+	const go = ["go", "note"];
+	for (const [name, turn, request, expected] of [
 		["Esc before the reply", async function* (claude, stop) { yield* claude.asks([text("go")]); yield* stop(); }],
-		["Esc while Claude thinks", async function* (claude, stop) { yield* half(claude.answers([text("go")], thought("plan"))); yield* stop(); }],
-		["Esc during a tool", async function* (claude, stop) { yield* firstCall(claude); yield* stop(); }, ["go", "note", "plan + read", "stopped"]],
+		["Esc while Claude thinks", async function* (claude, stop) { yield* half(claude.answers([text("go")], thought("plan"))); yield* stop(); }, go],
+		["Esc during a tool", async function* (claude, stop) { yield* firstCall(claude); yield* stop(); }, go, [...go, "plan + read", "stopped"]],
 		["Esc during a tool, with Claude Code's own words in the middle of the reply", async function* (claude, stop) {
 			yield* claude.answers([text("go")], thought("plan"), text("first part"));
 			yield* claude.answers([text("Output token limit hit. Resume directly.")], thought("new plan"), readCall("toolu_ended"));
 			yield* stop();
-		}, ["go", "note", "plan + first part + read", "stopped"]],
+		}, go, [...go, "plan + first part + read", "stopped"]],
 		["Esc during the reply to its result", async function* (claude, stop) {
 			yield* firstCall(claude);
 			yield* half(claude.answers(await result("toolu_ended"), text("half a rep")));
 			yield* stop();
-		}, ["go", "note", "plan + read", "file text", "note", "half a rep"]],
+		}, [...go, "plan + read", "file text", "note"], [...go, "plan + read", "file text", "note", "half a rep"]],
 		["an error instead of that reply", async function* (claude) {
 			yield* firstCall(claude);
 			yield* claude.asks(await result("toolu_ended"));
 			yield { type: "result", subtype: "error_during_execution", is_error: true, errors: ["the service refused"] };
-		}, ["go", "note", "plan + read", "file text"]],
+		}, undefined, [...go, "plan + read", "file text"]],
 	]) {
 		for (const earlier of [[], ["earlier", "note", "earlier answer"]]) {
 			const label = `${name}, in ${earlier.length ? "a later" : "the first"} turn`;
-			const options = { sessionId: `omp-ended: ${label}`, cwd };
+			const options = { ...hosted, sessionId: `omp-ended: ${label}` };
 			const history = [user("go")];
 			if (earlier.length) {
 				const { answer } = await answered([user("earlier")], options, (async function* () {
@@ -2372,14 +2391,18 @@ console.log("ok   /btw follow-ups resume their mirror until the main conversatio
 			messages = async function* (closed) {
 				yield* turn(claudeCode(), async function* () { controller.abort(); await closed; });
 			};
+			let sent;
 			for (let ended = false; !ended;) {
-				const reply = structuredClone(await send(history, { ...options, signal: controller.signal }));
+				sent = [...history];
+				const reply = structuredClone(await send(sent, { ...options, signal: controller.signal }));
 				await new Promise(setImmediate);
 				history.push(reply);
 				ended = controller.signal.aborted || reply.stopReason !== "toolUse";
 				if (reply.stopReason === "toolUse") history.push(ended ? stopped("toolu_ended") : toolResult("toolu_ended", "file text"));
 			}
-			const old = file(options);
+			const { resume, sessionId = resume } = queries.at(-1).options;
+			const old = sessionPath(sessionId, cwd);
+			assert.deepEqual(await refreshed(sent, options), request && [...earlier, ...request], `refresh after ${label}`);
 			const next = await answered([...history, user("go on")], options);
 			assert.equal(next.answer.content[0].text, "A", next.answer.errorMessage);
 			assert.deepEqual(next.session, expected ? [...earlier, ...expected] : earlier.length ? earlier : undefined, label);
@@ -2387,8 +2410,9 @@ console.log("ok   /btw follow-ups resume their mirror until the main conversatio
 			if (controller.signal.aborted) assert.equal(existsSync(old), false, "a stopped Claude Code can still write to its own file");
 		}
 	}
+	await host.emit({ type: "session_shutdown" });
 }
-console.log("ok   after a turn that ended early, the conversation goes on from its latest request that got a reply");
+console.log("ok   after a turn that ended early, the conversation goes on from its latest request that got a reply, and OMP can keep that in the cache");
 
 // OMP's Auto-Learn capture runs on a copy of the main conversation under a new
 // session ID, with the main session as its promptCacheKey. It forks the main
@@ -2447,13 +2471,6 @@ console.log("ok   Auto-Learn captures fork the main mirror when their history ma
 	assert.equal(existsSync(sideFile), false, "continued side mirrors are removed");
 }
 console.log("ok   session switches drop side mirrors and retain ordinary mirrors");
-const warmUsage = { type: "stream_event", event: { type: "message_start", message: { usage: {
-	input_tokens: 2, cache_read_input_tokens: 5000, cache_creation_input_tokens: 0, output_tokens: 1,
-} } } };
-const warmThinking = { type: "stream_event", event: {
-	type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" },
-} };
-const warmReply = [warmUsage, warmThinking, { type: "stream_event", event: { type: "message_stop" } }];
 /** Saves what Claude Code would have: the request, up to the entry `end`, and the start of the reply to it. */
 async function saveTranscript({ options: { cwd, resume, sessionId = resume } }, end = "asked", call = "toolu_open") {
 	const { sessionPath } = await import("../src/session-extend.ts");

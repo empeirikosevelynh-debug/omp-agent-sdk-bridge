@@ -30,6 +30,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Read the conversation from the prompt cache when OMP asks Claude something on the side: `/btw`, how far each subagent is, a guess at your next message, a recap or a title. Before, each of these questions wrote the whole conversation to the cache again, at many times the cost.
 - Let Claude see in a side question which tool calls are still running, as on OMP's built-in providers.
 - After you press Esc or a turn fails, read the conversation from the prompt cache with your next message, and keep Claude's earlier thinking. Before, a conversation that was stopped in its first turn was written to the cache again as a whole, without that thinking.
+- Keep the conversation in the prompt cache between turns after you press Esc in the middle of a reply, too.
 
 ## [1.2.0] - 2026-12-23
 

@@ -125,9 +125,14 @@ const EXTRA_USAGE_ERROR = /extra usage|out of extra usage|third-party apps now d
 // limits without being one, so neither OMP nor Claude may take it for one that resets.
 const PLAN_REFUSAL = /third-party apps now draw/i;
 
+/** True when a request failed because Anthropic serves it only as Extra Usage. */
+export function isExtraUsageError(message: string): boolean {
+	return EXTRA_USAGE_ERROR.test(message);
+}
+
 /** Rewrites a Claude Code error into something actionable, or returns it unchanged. */
 export function explainClaudeError(message: string): string {
-	if (EXTRA_USAGE_ERROR.test(message)) {
+	if (isExtraUsageError(message)) {
 		// Waiting helps only if the text names a reset, and never with a refusal. Otherwise the request takes
 		// credits, and "top up" tells OMP's classifier so: it reports the error instead of waiting.
 		if (PLAN_REFUSAL.test(message) || !/\bresets?\b/i.test(message)) {

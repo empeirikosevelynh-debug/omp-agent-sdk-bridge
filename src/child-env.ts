@@ -95,6 +95,8 @@ export interface ChildEnvOptions {
 	/** Hold native 1M models to the 200K window selected for this query. */
 	disableOneMContext?: boolean;
 	maxOutputTokens?: number;
+	/** How often Claude Code sends a failed request again. Default: as often as it likes. */
+	maxRetries?: number;
 	/** A turn of an OMP conversation, where OMP runs the tools; not a one-shot call or AskClaude. */
 	conversation?: boolean;
 	/** MCP servers from the user's Claude Code configuration are on (strictMcpConfig: false). */
@@ -188,6 +190,7 @@ export function ccChildEnv(opts: ChildEnvOptions = {}, parent: NodeJS.ProcessEnv
 	if (opts.clientApp) setEnvKey(env, "CLAUDE_AGENT_SDK_CLIENT_APP", opts.clientApp);
 	if (opts.disableOneMContext) setEnvKey(env, "CLAUDE_CODE_DISABLE_1M_CONTEXT", "1");
 	if (opts.maxOutputTokens !== undefined) setEnvKey(env, "CLAUDE_CODE_MAX_OUTPUT_TOKENS", String(opts.maxOutputTokens));
+	if (opts.maxRetries !== undefined) setEnvKey(env, "CLAUDE_CODE_MAX_RETRIES", String(opts.maxRetries));
 	// Claude Code's documented TTL controls, for both of its request buckets (main
 	// conversation, and side requests such as titles). On a subscription it would
 	// otherwise write 1h entries, billed at 2x input against 1.25x for 5m; measured on

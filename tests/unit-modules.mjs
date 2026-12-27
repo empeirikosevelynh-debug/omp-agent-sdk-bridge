@@ -109,7 +109,7 @@ test("Claude Code leaves a reply that breaks off to OMP, but only in OMP's conve
 const DOCUMENTED_CHILD_ENV = new Set([
 	"ENABLE_CLAUDEAI_MCP_SERVERS", "DISABLE_AUTO_COMPACT", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
 	"CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS", "CLAUDE_AGENT_SDK_CLIENT_APP", "CLAUDE_CODE_DISABLE_1M_CONTEXT",
-	"CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+	"CLAUDE_CODE_MAX_OUTPUT_TOKENS", "CLAUDE_CODE_MAX_RETRIES",
 	"CLAUDE_CODE_PROMPT_CACHE_TTL", "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL", "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING",
 	"CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS",
 	"CLAUDE_CODE_DISABLE_ATTACHMENTS", "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK",
@@ -117,7 +117,7 @@ const DOCUMENTED_CHILD_ENV = new Set([
 
 test("the bridge sets only Claude Code variables that Anthropic documents", () => {
 	for (const billing of ["inherit", "subscription", "apiKey"]) {
-		const env = ccChildEnv({ billing, clientApp: "omp-agent-sdk-bridge/1.0.0", disableOneMContext: true, maxOutputTokens: 256, conversation: true }, billing === "apiKey" ? { ANTHROPIC_API_KEY: "sk" } : {});
+		const env = ccChildEnv({ billing, clientApp: "omp-agent-sdk-bridge/1.0.0", disableOneMContext: true, maxOutputTokens: 256, maxRetries: 0, conversation: true }, billing === "apiKey" ? { ANTHROPIC_API_KEY: "sk" } : {});
 		const added = Object.keys(env).filter((k) => k !== "ANTHROPIC_API_KEY");
 		assert.deepEqual(added.filter((k) => !DOCUMENTED_CHILD_ENV.has(k)), [], billing);
 	}

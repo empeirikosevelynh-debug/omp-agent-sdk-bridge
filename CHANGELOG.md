@@ -8,8 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 - README section on OMP's `orchestrate` keyword: how to use it, how to keep its subagents on the bridge, and what a run costs you.
+- OMP keeps the prompt cache alive while a tool call or a reply takes longer than the cache lasts, for the main conversation and for every subagent, as it does on its built-in Anthropic provider. The bridge refreshed only the main conversation, and only between turns, so everyone else who waited for more than five minutes wrote their whole conversation to the cache again.
 
 ### Changed
+- A cache refresh sends exactly the last request again and asks for one token of reply. OMP now adds refreshes to the session's cost. If Anthropic refuses one, the bridge tells you, and the session sends no more.
 - Claude Code no longer adds notes of its own to OMP conversations: task list nudges, changed files, and a reminder to keep you updated that contradicts OMP's `orchestrate` instructions. Set `CLAUDE_CODE_DISABLE_ATTACHMENTS=0` to keep them. They stay in AskClaude and with `provider.strictMcpConfig: false`.
 - The README's terms section quotes Anthropic's pages exactly, adds the one on third-party tools, and marks the project's own cautions as such.
 
@@ -25,6 +27,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Run each tool call once and give it its own result, also when Claude uses OMP's short tool name, as the `orchestrate` instructions do, or a name that doesn't exist. OMP ran calls that Claude Code had refused, and other calls in the same reply could get their results.
 - Give Claude long tool output as OMP sends it. Claude Code cut a failed command's output at 10,000 characters and replaced other results over 50,000 with a short preview.
 - Don't let a low `MCP_TOOL_TIMEOUT` of your own cut off OMP's tools. After the first cut, no tool worked for the rest of the turn.
+- Read the conversation from the prompt cache when OMP asks Claude something on the side: `/btw`, how far each subagent is, a guess at your next message, a recap or a title. Before, each of these questions wrote the whole conversation to the cache again, at many times the cost.
+- Let Claude see in a side question which tool calls are still running, as on OMP's built-in providers.
+- After you press Esc or a turn fails, read the conversation from the prompt cache with your next message, and keep Claude's earlier thinking. Before, a conversation that was stopped in its first turn was written to the cache again as a whole, without that thinking.
 
 ## [1.2.0] - 2026-12-23
 

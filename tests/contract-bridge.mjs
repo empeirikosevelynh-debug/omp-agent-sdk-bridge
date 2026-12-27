@@ -61,7 +61,6 @@ mock.module("@anthropic-ai/claude-agent-sdk", () => ({
 const { default: extension, __test } = await import("../src/index.ts");
 const { AuthStorage, streamSimple } = await import("@oh-my-pi/pi-ai");
 const AIError = await import("@oh-my-pi/pi-ai/error");
-const { AXES } = await import("@oh-my-pi/pi-catalog/compat/axes");
 const { ModelRegistry } = await import("@oh-my-pi/pi-coding-agent/config/model-registry");
 const { bindPreparedExtensions } = await import("@oh-my-pi/pi-coding-agent/extensibility/extensions/loader");
 const auth = await AuthStorage.create(join(agentDir, "bridge", "agent.db"));
@@ -2147,54 +2146,85 @@ const warmUsage = { type: "stream_event", event: { type: "message_start", messag
 const warmThinking = { type: "stream_event", event: {
 	type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" },
 } };
+const warmReply = [warmUsage, warmThinking, { type: "stream_event", event: { type: "message_stop" } }];
+/** Saves what Claude Code would have: the request, up to the entry `end`, and the start of the reply to it. */
+async function saveTranscript({ options: { cwd, resume, sessionId = resume } }, end = "asked", call = "toolu_open") {
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const path = sessionPath(sessionId, cwd);
+	mkdirSync(dirname(path), { recursive: true });
+	appendFileSync(path, [
+		{ type: "user", uuid: end, message: { role: "user", content: "test" } },
+		{ type: "assistant", uuid: `${end}-reply`, parentUuid: end, message: { role: "assistant", id: `msg_${end}`, content: [{ type: "tool_use", id: call, name: "read", input: {} }] } },
+	].map((entry) => `${JSON.stringify(entry)}\n`).join(""));
+}
 {
 	const cwd = process.env.PI_CODING_AGENT_DIR;
 	const binding = await bind();
 	const { runner, options } = await hostBinding(binding, SessionManager.create(cwd, join(agentDir, "journal-warming")));
 	const warm = { ...options, maxTokens: 1 };
-	const replay = (batch, opts = warm) => run(batch, context, opts);
+	let current = model;
+	const replay = async (batch, opts = warm) => {
+		messages = batch;
+		const result = await registered.streamSimple(current, context, opts).result();
+		await new Promise(setImmediate);
+		return result;
+	};
 	const previous = process.env.OCB_WARM_FIXTURE;
 	try {
-		process.env.OCB_WARM_FIXTURE = "turn";
-		await replay([success("ready")], { ...options, reasoning: "low", maxTokens: 256 });
-		const turn = queries.at(-1);
-		const before = queries.length;
-		assert.equal((await replay([], { ...warm, signal: AbortSignal.abort() })).stopReason, "aborted");
-		assert.equal(queries.length, before, "pre-abort must not spawn a warm query");
-
-		process.env.OCB_WARM_FIXTURE = "refresh";
 		const updatedUsage = { type: "stream_event", event: { type: "message_delta", usage: { output_tokens: 3 } } };
 		const textDelta = { type: "stream_event", event: {
 			type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "never publish" },
 		} };
-		for (const [cutoff, preceding, output] of [[hiddenThinking, [], 1], [warmThinking, [], 1], [textDelta, [updatedUsage], 3]]) {
-			const refreshed = await replay(async function* () {
-				yield warmUsage;
-				yield* preceding;
-				yield cutoff;
-				throw new Error("the bridge pulled again after generation started");
-			});
-			assert.equal(refreshed.stopReason, "stop", refreshed.errorMessage);
-			assert.deepEqual([refreshed.usage.cacheRead, refreshed.usage.cacheWrite, refreshed.usage.output], [5000, 0, output]);
-			assert.deepEqual(refreshed.content, [], "generation is never exposed to OMP");
-			const child = queries.at(-1);
-			assert.equal(child.closed, true);
-			assert.equal(child.options.resume, turn.options.sessionId);
-			assert.equal(child.options.forkSession, true);
-			assert.equal(child.options.persistSession, false);
-			assert.equal(child.options.sessionId, undefined);
-			assert.equal(child.options.env.OCB_WARM_FIXTURE, "refresh");
-			assert.equal(child.options.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, "256");
-			assert.deepEqual({ ...child.options.env, OCB_WARM_FIXTURE: "turn" }, turn.options.env, "otherwise the turn's own environment");
-			for (const key of ["systemPrompt", "settings", "effort", "thinking", "tools", "allowedTools"]) {
-				assert.deepEqual(child.options[key], turn.options[key], key);
+		const stop = warmReply.at(-1);
+		// Opus 4.5 thinks on a budget, which follows from the output limit. With another limit the request
+		// would miss the cache, so its reply is cut off. The others get to write one token.
+		for (const [id, limit, replies] of [
+			["claude-opus-4-5", "256", [[hiddenThinking], [warmThinking], [updatedUsage, textDelta]]],
+			["claude-haiku-5-5", "1", [[hiddenThinking, warmThinking, assistant("not an error"), textDelta, updatedUsage, stop], [stop]]],
+		]) {
+			current = registry.find("claude-bridge", id);
+			process.env.OCB_WARM_FIXTURE = "turn";
+			await replay([success("ready")], { ...options, reasoning: "low", maxTokens: 256 });
+			const turn = queries.at(-1);
+			await saveTranscript(turn);
+			const before = queries.length;
+			assert.equal((await replay([], { ...warm, signal: AbortSignal.abort() })).stopReason, "aborted");
+			assert.equal(queries.length, before, "pre-abort must not spawn a warm query");
+
+			process.env.OCB_WARM_FIXTURE = "refresh";
+			for (const reply of replies) {
+				const refreshed = await replay(async function* () {
+					yield warmUsage;
+					yield* reply;
+					throw new Error("the bridge pulled again after the cutoff");
+				});
+				assert.equal(refreshed.stopReason, "stop", refreshed.errorMessage);
+				assert.deepEqual([refreshed.usage.cacheRead, refreshed.usage.cacheWrite, refreshed.usage.output], [5000, 0, reply.includes(updatedUsage) ? 3 : 1]);
+				assert.deepEqual(refreshed.content, [], "generation is never exposed to OMP");
+				const child = queries.at(-1);
+				assert.equal(child.closed, true);
+				assert.deepEqual(child.input, [], "nothing is added to the conversation");
+				assert.equal(child.options.resume, turn.options.sessionId);
+				assert.equal(child.options.resumeSessionAt, "asked", "the fork ends with the last request, not with the reply to it");
+				assert.equal(child.options.forkSession, true);
+				assert.equal(child.options.persistSession, false);
+				assert.equal(child.options.sessionId, undefined);
+				assert.equal(child.options.env.OCB_WARM_FIXTURE, "refresh");
+				assert.equal(child.options.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, limit);
+				assert.equal(child.options.settings.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, limit);
+				assert.equal(child.options.maxBudgetUsd > 0, limit === "1", "Claude Code would ask for the rest of a reply that reached the limit");
+				assert.deepEqual({ ...child.options.env, OCB_WARM_FIXTURE: "turn", CLAUDE_CODE_MAX_OUTPUT_TOKENS: "256" }, turn.options.env, "otherwise the turn's own environment");
+				assert.deepEqual({ ...child.options.settings, env: turn.options.settings.env }, turn.options.settings);
+				for (const key of ["systemPrompt", "effort", "thinking", "tools", "allowedTools"]) {
+					assert.deepEqual(child.options[key], turn.options[key], key);
+				}
+				assert.deepEqual(Object.keys(child.options.mcpServers), Object.keys(turn.options.mcpServers));
+				assert.equal(child.options.model, turn.options.model);
+				assert.equal(child.options.strictMcpConfig, true);
 			}
-			assert.deepEqual(Object.keys(child.options.mcpServers), Object.keys(turn.options.mcpServers));
-			assert.equal(child.options.model, turn.options.model);
-			assert.equal(child.options.strictMcpConfig, true);
 		}
 		const ledger = readFileSync(join(cwd, "claude-bridge", "usage-ledger.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
-		assert.deepEqual(ledger.filter(row => row.kind === "warm").slice(-2).map(row => [row.cacheRead, row.cacheWrite, row.output]), [[5000, 0, 1], [5000, 0, 3]]);
+		assert.deepEqual(ledger.filter(row => row.kind === "warm").slice(-2).map(row => [row.cacheRead, row.cacheWrite, row.output]), [[5000, 0, 3], [5000, 0, 1]]);
 
 		const early = await replay([warmUsage, overage, warmThinking, success("never read")]);
 		assert.match(early.errorMessage, /Extra Usage/);
@@ -2212,7 +2242,7 @@ const warmThinking = { type: "stream_event", event: {
 		await runner.emit({ type: "session_shutdown" });
 	}
 }
-console.log("ok   warm fork closes on thinking start or first delta, records usage, and stops on pre-cut-off Extra Usage");
+console.log("ok   a refresh repeats the last request for one token of reply, records usage, and stops on pre-cut-off Extra Usage");
 {
 	const { ensurePersonaStyle } = await import("../src/persona-style.ts");
 	const cwd = process.env.PI_CODING_AGENT_DIR;
@@ -2228,7 +2258,8 @@ console.log("ok   warm fork closes on thinking start or first delta, records usa
 		utimesSync(path, 0, 0);
 		for (let i = 0; i < 8; i++) ensurePersonaStyle(`# Personality\nNewer fixture ${i}`, root);
 		assert.equal(existsSync(path), false, "newer styles evicted the original");
-		const refreshed = await run([warmUsage, warmThinking], ctx, { ...options, maxTokens: 1 });
+		await saveTranscript(turn);
+		const refreshed = await run(warmReply, ctx, { ...options, maxTokens: 1 });
 		assert.equal(refreshed.stopReason, "stop", refreshed.errorMessage);
 		assert.equal(queries.at(-1).options.settings.outputStyle, turn.options.settings.outputStyle);
 		assert.match(readFileSync(path, "utf8"), /Original refresh persona fixture/);
@@ -2371,8 +2402,8 @@ console.log("ok   ordinary limits reach Claude Code in every request path and st
 	assert.equal(after.usage.contextTokens, 40_033);
 }
 console.log("ok   continuations preserve reply text, latest context, per-response cost, terminal length and late Extra Usage");
-if (!AXES["prompt-cache-refresh"]) {
-	const before = queries.length;
+{
+	// OMP's own warmer asks for the refreshes, here during a long tool call and then between two turns.
 	const configPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
 	const originalConfig = readFileSync(configPath, "utf8");
 	const originalAccount = accountInfo;
@@ -2381,33 +2412,40 @@ if (!AXES["prompt-cache-refresh"]) {
 	const binding = await bind();
 	const manager = SessionManager.create(agentDir, join(agentDir, "journal-real-warmer"));
 	const { runner, options } = await hostBinding(binding, manager);
-	const seed = await run([success("real warmer fixture")], context, options);
-	assert.equal(seed.stopReason, "stop", seed.errorMessage);
-	messages = [warmUsage, warmThinking];
+	const opus = registry.find("claude-bridge", "claude-opus-5-6");
+	const send = (ctx, opts = options) => registered.streamSimple(opus, ctx, opts).result();
+	const round = await openToolRound(send, "toolu_long");
+	await saveTranscript(round.query);
 	const { CacheWarmer } = await import("@oh-my-pi/pi-coding-agent/session/cache-warmer");
 	const onDecision = binding.extensions[0].handlers.get("cache_warming_decision")[0];
+	const terminal = { model: opus, sessionManager: manager, mode: "tui", hasUI: true, agent: { kind: "main" },
+		isIdle: () => idle, hasPendingMessages: () => false };
+	const hit = async function* () {
+		yield* warmReply;
+		throw new Error("the bridge pulled again after the reply");
+	};
+	let request = context;
 	let warmed = Promise.withResolvers();
 	let decided = Promise.withResolvers();
 	let pendingDecision;
 	let streams = 0;
 	let idle = false;
 	const warmer = new CacheWarmer({
-		getMode: () => idle ? "idle" : "streaming",
-		getPromptTokens: () => 100_000,
+		getMode: () => "idle",
+		getPromptTokens: () => 90_000,
 		stream: (model, ctx, opts) => { streams++; return registered.streamSimple(model, ctx, opts); },
 		decide: async (event) => {
 			decided.resolve(event.action);
 			if (pendingDecision) return pendingDecision.promise;
-			return (await onDecision(event, { model, sessionManager: manager, isIdle: () => idle }))?.action ?? event.action;
+			return (await onDecision(event, terminal))?.action ?? event.action;
 		},
 	});
 	warmer.onWarmed = (message, _, refresh) => warmed.resolve({ message, refresh });
 	const timeout = setTimeout(() => {
 		decided.reject(new Error("no warmer decision"));
 		warmed.resolve(undefined);
-	}, 2000);
+	}, 5000);
 	try {
-		const warmModel = { ...model, promptCache: { short: 300 }, cost: { input: 4, output: 20, cacheRead: 0.4, cacheWrite: 5 } };
 		// Run the real decision at its scheduled slot without waiting for the cache TTL
 		// or racing the warmer's strict wall-clock expiry margin.
 		const schedule = globalThis.setTimeout;
@@ -2426,14 +2464,35 @@ if (!AXES["prompt-cache-refresh"]) {
 			return slot;
 		};
 		const startAtScheduledSlot = () => takeScheduledSlot(() => {
-			warmer.start({ model: warmModel, context, options: { ...options, cacheRetention: "short" } }, () => undefined);
+			warmer.start({ model: opus, context: request, options: { ...options, cacheRetention: "short" } }, () => undefined);
 			if (idle) warmer.onAgentSettled();
 		});
+		/** Fires a refresh that stays open once the service has taken it. */
+		const startOpenRefresh = async () => {
+			const accepted = Promise.withResolvers();
+			const ended = Promise.withResolvers();
+			warmed = Promise.withResolvers();
+			warmer.onRefreshEnd = ended.resolve;
+			messages = async function* (closed) {
+				yield warmUsage;
+				accepted.resolve(queries.at(-1));
+				await closed;
+			};
+			(await startAtScheduledSlot())();
+			return { query: await accepted.promise, ended: ended.promise };
+		};
+		const before = queries.length;
+		messages = hit;
 		(await startAtScheduledSlot())();
-		assert.equal(await decided.promise, "warm", "OMP otherwise would replay");
-		assert.equal((await warmed.promise)?.message.usage.cacheRead, 5000, "OMP receives the refresh usage");
+		assert.equal(await decided.promise, "warm", "OMP asks for a refresh while the tool runs");
+		const first = await warmed.promise;
+		assert.equal(first?.message.usage.cacheRead, 5000, "OMP receives the refresh usage");
+		assert.equal(first.refresh.hit, true);
 		assert.equal(streams, 1);
-		assert.equal(queries.length, before + 2, "only the real turn and one refresh reached the SDK");
+		assert.equal(queries.length, before + 1, "one refresh reached the SDK");
+		assert.equal(queries.at(-1).options.resume, round.query.options.sessionId);
+		assert.equal(queries.at(-1).options.resumeSessionAt, "asked");
+		assert.equal(round.query.closed, false, "the conversation still waits for its tool");
 		// Cancel while OMP is waiting on an extension decision. Even approving the
 		// stale decision must not dispatch a refresh.
 		decided = Promise.withResolvers();
@@ -2445,26 +2504,16 @@ if (!AXES["prompt-cache-refresh"]) {
 		pendingDecision.resolve("warm");
 		await new Promise(setImmediate);
 		assert.equal(streams, 1, "late approval cannot replay after cancellation");
-		assert.equal(queries.length, before + 2);
+		assert.equal(queries.length, before + 1);
 
 		// Cancellation after the provider accepted the replay, before generation.
-		const accepted = Promise.withResolvers();
-		const cancelled = Promise.withResolvers();
 		const ledgerPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge", "usage-ledger.jsonl");
 		const warmRows = () => readFileSync(ledgerPath, "utf8").trim().split("\n").map(JSON.parse).filter(row => row.kind === "warm");
 		const priorRows = warmRows().length;
-		warmer.onRefreshEnd = cancelled.resolve;
 		pendingDecision = undefined;
-		warmed = Promise.withResolvers();
-		messages = async function* (closed) {
-			yield warmUsage;
-			accepted.resolve();
-			await closed;
-		};
-		(await startAtScheduledSlot())();
-		await accepted.promise;
+		const cancelled = await startOpenRefresh();
 		warmer.cancel();
-		assert.equal((await cancelled.promise).outcome, "aborted");
+		assert.equal((await cancelled.ended).outcome, "aborted");
 		const observed = await Promise.race([warmed.promise, Promise.resolve(undefined)]);
 		assert.equal(observed?.message.stopReason, "aborted");
 		assert.equal(observed.message.usage.cacheRead, 5000, "OMP can journal already-observed usage");
@@ -2475,13 +2524,13 @@ if (!AXES["prompt-cache-refresh"]) {
 		// The first hit spends more than buying out the streaming wait. The
 		// completed recipe is still eligible, but OMP's second decision must stand.
 		messages = [{ ...warmUsage, event: { ...warmUsage.event, message: {
-			usage: { ...warmUsage.event.message.usage, cache_read_input_tokens: 2_000_000 },
-		} } }, warmThinking];
-		const first = await startAtScheduledSlot();
+			usage: { ...warmUsage.event.message.usage, cache_read_input_tokens: 5_000_000 },
+		} } }, ...warmReply.slice(1)];
+		const costly = await startAtScheduledSlot();
 		const next = await takeScheduledSlot(async () => {
 			const ended = Promise.withResolvers();
 			warmer.onRefreshEnd = ended.resolve;
-			first();
+			costly();
 			assert.equal((await ended.promise).outcome, "hit");
 		});
 		const spent = warmer.status.decision;
@@ -2494,42 +2543,82 @@ if (!AXES["prompt-cache-refresh"]) {
 		assert.equal(streams, sent, "subscription must not reverse the streaming spend stop");
 		assert.equal(warmer.status.reason, "refresh spend reached the cost of losing the cache");
 
+		// The tool ends while a refresh runs. The result goes on to Claude at once, and that request reads the cache itself.
+		const overtaken = await startOpenRefresh();
+		request = await round.finish();
+		request = { ...request, messages: request.messages.slice(0, -2) };
+		assert.equal(overtaken.query.closed, true);
+		await overtaken.ended;
+		await saveTranscript(round.query, "answered");
+
 		idle = true;
 		decided = Promise.withResolvers();
 		warmed = Promise.withResolvers();
-		messages = [warmUsage, warmThinking];
+		messages = hit;
+		const between = streams;
 		(await startAtScheduledSlot())();
 		assert.equal(await decided.promise, "stop", "OMP's idle dollar floor would stop");
 		assert.equal((await warmed.promise)?.message.usage.cacheRead, 5000, "a profitable idle refresh still runs on a Claude plan");
-		assert.equal(streams, sent + 1);
+		assert.equal(streams, between + 1);
+		assert.equal(queries.at(-1).options.resumeSessionAt, "answered", "with the tool's result this time");
+		// Between turns, the cache of a session that nobody watches is left to expire.
+		const event = { type: "cache_warming_decision", method: "replay", warmCost: 0.05, missCost: 0.5, spentCost: 0, continuationProbability: 0.15 };
+		const decide = (action, change = {}, more = {}) => onDecision({ ...event, action, ...more }, { ...terminal, ...change });
+		assert.deepEqual(await decide("stop"), { action: "warm" });
+		assert.equal(await decide("warm"), undefined, "OMP's own choice stands");
+		assert.equal(await decide("stop", {}, { warmCost: 0.08 }), undefined, "it doesn't pay");
+		assert.equal(await decide("compact"), undefined);
+		for (const change of [{ mode: "print", hasUI: false }, { mode: "rpc" }, { agent: { kind: "sub" } }, { hasPendingMessages: () => true },
+			{ model: { ...opus, id: "another-model" } }]) {
+			assert.deepEqual(await decide("warm", change), { action: "stop" }, JSON.stringify(change));
+			assert.equal(await decide("stop", change), undefined);
+		}
+		for (const change of [{}, { agent: { kind: "sub" }, mode: "print", hasUI: false }]) {
+			assert.equal(await decide("warm", { ...change, isIdle: () => false }), undefined, "while an agent works, OMP decides");
+			assert.equal(await decide("stop", { ...change, isIdle: () => false }), undefined);
+		}
+		assert.deepEqual(await decide("warm", { sessionManager: { getSessionFile: () => undefined }, isIdle: () => false }), { action: "stop" }, "nothing to send again");
+		assert.equal(await decide("warm", { model: { ...opus, provider: "anthropic" }, mode: "print" }), undefined, "not one of the bridge's models");
 
 		// Switch the actual journal while the SDK is waiting after acceptance.
 		// The host's persistence callback would write to the new journal.
-		const switchAccepted = Promise.withResolvers();
-		const switchEnded = Promise.withResolvers();
 		const oldJournal = manager.getSessionId();
 		const rowsBeforeSwitch = warmRows().length;
-		messages = async function* (closed) {
-			yield warmUsage;
-			switchAccepted.resolve();
-			await closed;
-		};
-		warmer.onRefreshEnd = switchEnded.resolve;
+		const switched = await startOpenRefresh();
 		warmer.onWarmed = (message, _, refresh) => manager.appendModelUsage({
 			purpose: "cache-warm", api: message.api, model: message.model, provider: message.provider,
 			usage: message.usage, stopReason: message.stopReason, cacheRefresh: refresh,
 		}, { sessionId: manager.getSessionId(), parentId: manager.getLeafId() });
-		(await startAtScheduledSlot())();
-		await switchAccepted.promise;
 		await manager.newSession();
 		assert.notEqual(manager.getSessionId(), oldJournal);
 		warmer.cancel();
 		await runner.emit({ type: "session_switch", reason: "new" });
-		assert.equal((await switchEnded.promise).outcome, "aborted");
+		assert.equal((await switched.ended).outcome, "aborted");
 		assert.ok(!manager.getEntries().some((entry) => entry.type === "model_usage"), "refresh usage must not reach the successor journal");
 		assert.equal(warmer.confirmedEntry, undefined);
 		assert.deepEqual(warmRows().slice(rowsBeforeSwitch).map(({ aborted, cacheRead, session }) => [aborted, cacheRead, session]),
 			[[true, 5000, oldJournal.slice(-8)]]);
+
+		// Extra Usage in a side question ends the refreshes of this conversation, a running one included.
+		const seed = async () => {
+			messages = [success("ready")];
+			assert.equal((await send(context)).stopReason, "stop");
+			await saveTranscript(queries.at(-1));
+		};
+		request = context;
+		warmer.onWarmed = undefined;
+		await seed();
+		const charged = await startOpenRefresh();
+		messages = [overage, success("never")];
+		assert.match((await send(context, { ...options, parentSessionId: options.sessionId, sessionId: `${options.sessionId}:side:one` })).errorMessage, /Extra Usage/);
+		assert.equal(charged.query.closed, true);
+		await charged.ended;
+		await seed();
+		assert.deepEqual(await decide("warm"), { action: "stop" }, "not even after another turn");
+		assert.deepEqual(await decide("warm", { isIdle: () => false }), { action: "stop" });
+		await runner.emit({ type: "session_switch", reason: "new" });
+		await seed();
+		assert.equal(await decide("warm"), undefined, "the next conversation starts afresh");
 	} finally {
 		clearTimeout(timeout);
 		warmer.cancel();
@@ -2537,126 +2626,7 @@ if (!AXES["prompt-cache-refresh"]) {
 		accountInfo = originalAccount;
 		writeFileSync(configPath, originalConfig);
 	}
-	console.log("ok   real OMP warming journals cancelled usage, preserves streaming spend stops, and overrides the idle dollar floor");
-} else {
-	// OMP's catalog no longer refreshes bridge models. Drive its extension timers on a virtual clock.
-	const binding = await bind();
-	const manager = SessionManager.create(agentDir, join(agentDir, "journal-idle"));
-	const settings = Settings.isolated({ "providers.cacheWarming": "idle" });
-	const { runner, options } = await hostBinding(binding, manager, undefined, settings);
-	const originalAccount = accountInfo;
-	const clock = Date.now;
-	let now = clock(), timer, pending = false;
-	const ui = {
-		sessionManager: manager, model, hasUI: true, mode: "tui", agent: { kind: "main" },
-		isIdle: () => true, hasPendingMessages: () => pending,
-		setTimeout(callback, delay) {
-			assert.equal(timer, undefined);
-			timer = { callback, delay };
-			return timer;
-		},
-		clearTimer(handle) { assert.equal(handle, timer); timer = undefined; },
-	};
-	const usage = (read, write, extra = {}) => ({ type: "stream_event", event: { type: "message_start",
-		message: { usage: { input_tokens: 3, output_tokens: 1, cache_read_input_tokens: read, cache_creation_input_tokens: write, ...extra } } } });
-	const seed = async (opts = {}, start = usage(0, 100_000)) => {
-		const answer = await run([start, { type: "stream_event", event: { type: "message_stop" } }, success("ready")],
-			context, { ...options, ...opts });
-		assert.equal(answer.stopReason, "stop", answer.errorMessage);
-	};
-	const hit = [usage(100_000, 0), hiddenThinking];
-	const fire = async (batch = hit, late = 0) => {
-		assert.equal(timer?.delay, 270_000, `expected a refresh after ${queries.at(-1).delivered.join(", ")}`);
-		const slot = timer;
-		timer = undefined;
-		now += slot.delay + late;
-		messages = batch;
-		await slot.callback();
-	};
-	try {
-		Date.now = () => now;
-		accountInfo = { apiProvider: "firstParty", subscriptionType: "max", tokenSource: "claude.ai" };
-		await seed();
-		assert.equal(timer, undefined, "headless sessions have no idle timer");
-		await startBinding(binding, ui, settings);
-		await seed({ cacheRetention: "none" });
-		await seed({}, usage(0, 1000));
-		await seed({}, usage(0, 100_000, { cache_creation: { ephemeral_1h_input_tokens: 100_000 } }));
-		assert.equal(timer, undefined, "no disabled, uneconomical or long-lived refresh");
-		await seed();
-		const source = queries.at(-1);
-		await fire();
-		const refresh = queries.at(-1);
-		assert.equal(refresh.options.resume, source.options.sessionId);
-		assert.equal(refresh.options.persistSession, false);
-		assert.equal(refresh.options.forkSession, true);
-		assert.deepEqual(refresh.delivered, ["stream_event", "system"]);
-		assert.equal(refresh.closed, true);
-		await fire([usage(0, 100_000), warmThinking]);
-		assert.equal(timer, undefined, "a miss never rearms");
-		await seed();
-		await fire([usage(100_000, 0, { input_tokens: 20_000 }), hiddenThinking]);
-		assert.equal(timer, undefined, "uncached input can make even a full cache hit too expensive to repeat");
-		await seed();
-		const before = queries.length;
-		pending = true;
-		await fire();
-		pending = false;
-		assert.equal(queries.length, before, "pending user input wins");
-		await seed();
-		await fire(hit, 31_000);
-		assert.equal(queries.length, before + 1, "a sleeping client skips a late refresh");
-		await seed();
-		const old = timer;
-		await seed();
-		assert.notEqual(timer, old);
-		const resumed = queries.length;
-		await old.callback();
-		assert.equal(queries.length, resumed, "a superseded timer cannot refresh the preceding turn");
-		for (let i = 0; i < 6; i++) await fire();
-		assert.equal(timer, undefined, "no refresh past 30 minutes idle");
-		const sideOverage = async () => {
-			const result = await run([overage, success("never")], context, { ...options,
-				parentSessionId: options.sessionId, sessionId: `${options.sessionId}:side:one` });
-			assert.match(result.errorMessage, /Extra Usage/);
-		};
-		await seed();
-		const stopped = timer;
-		assert.ok(stopped);
-		await sideOverage();
-		assert.equal(timer, undefined, "a side overage cancels the main timer");
-		const blockedAt = queries.length;
-		await stopped.callback();
-		assert.equal(queries.length, blockedAt, "a callback queued before cancellation cannot spend");
-		await seed();
-		assert.equal(timer, undefined, "a main turn does not silently rearm after a side overage");
-		await runner.emit({ type: "session_switch", reason: "new" });
-		await seed();
-		assert.ok(timer, "the successor session can warm after a side overage");
-		const accepted = Promise.withResolvers();
-		const running = fire(async function* (closed) {
-			yield usage(100_000, 0);
-			accepted.resolve(queries.at(-1));
-			await closed;
-		});
-		const active = await accepted.promise;
-		await sideOverage();
-		assert.equal(active.closed, true, "a side overage also closes an active main refresh");
-		await running;
-		assert.equal(timer, undefined);
-		await runner.emit({ type: "session_switch", reason: "new" });
-		await seed();
-		assert.ok(timer, "the successor session can warm after a cancelled refresh");
-		await fire([overage, ...hit]);
-		assert.deepEqual(queries.at(-1).delivered, ["rate_limit_event"]);
-		await seed();
-		assert.equal(timer, undefined, "a later turn cannot re-enable warming after Extra Usage");
-	} finally {
-		Date.now = clock;
-		accountInfo = originalAccount;
-		await runner.emit({ type: "session_shutdown" });
-	}
-	console.log("ok   interactive idle refreshes respect cache hits, age, session ownership, pending input and billing");
+	console.log("ok   OMP's cache refreshes run during a tool call and between turns, make way for the next request, and stop on Extra Usage");
 }
 {
 	const directory = join(agentDir, "journal-lifecycle");
@@ -2788,7 +2758,7 @@ console.log("ok   two loaded copies of the bridge keep serving each session from
 		const streamSimple = proxyStreamSimple((...request) => worker.call("stream", ...request));
 		return {
 			...session,
-			send: (ctx) => streamSimple(model, ctx, session.options).result(),
+			send: (ctx, opts) => streamSimple(model, ctx, { ...session.options, ...opts }).result(),
 			/** Resolves once the main thread has seen all that the worker sent before. */
 			settle: () => mainThread.call("settle"),
 			exit: () => mainThread.close("worker exited"),
@@ -2804,6 +2774,30 @@ console.log("ok   two loaded copies of the bridge keep serving each session from
 	// Another subagent starts and registers the provider again, from another copy of the bridge.
 	const second = await bindCopy((await import("../src/index.ts?copy=isolated")).default);
 	provider = providerFor(second);
+	// OMP's cache refreshes cross the link as well, each for its own conversation.
+	const replay = { maxTokens: 1, cacheReplay: true };
+	for (const [{ send }, { query }] of [[first, firstRound], [other, otherRound]]) {
+		await saveTranscript(query);
+		messages = warmReply;
+		const refreshed = await send(context, replay);
+		assert.equal(refreshed.usage.cacheRead, 5000, refreshed.errorMessage);
+		assert.equal(queries.at(-1).options.resume, query.options.sessionId);
+		assert.equal(queries.at(-1).options.resumeSessionAt, "asked");
+		assert.equal(query.closed, false);
+	}
+	const controller = new AbortController();
+	messages = async function* (closed) {
+		yield warmUsage;
+		controller.abort();
+		await closed;
+	};
+	assert.equal((await first.send(context, { ...replay, signal: controller.signal })).stopReason, "aborted");
+	assert.equal(queries.at(-1).closed, true, "OMP can call a refresh off from the worker");
+	messages = [warmUsage, overage, ...warmReply.slice(1)];
+	assert.match((await other.send(context, replay)).errorMessage, /Extra Usage/);
+	const sent = queries.length;
+	assert.equal((await other.send(context, replay)).stopReason, "error");
+	assert.equal(queries.length, sent, "Extra Usage ends the refreshes of that subagent");
 	const history = await firstRound.finish();
 	await followUp(first.send, history, firstRound.query);
 	provider = registered;
@@ -3003,7 +2997,8 @@ console.log("ok   AskClaude accepts only explicit off on boolean and enum privac
 		accountInfo = { apiProvider: "firstParty", subscriptionType: "Claude Pro" };
 		const options = { sessionId: "billing-subscription" };
 		assert.equal((await run([success("verified")], context, options, sub)).content[0]?.text, "verified");
-		const replay = () => run([warmUsage, warmThinking], context, { ...options, maxTokens: 1 }, sub);
+		await saveTranscript(queries.at(-1));
+		const replay = () => run(warmReply, context, { ...options, maxTokens: 1 }, sub);
 		assert.equal((await replay()).usage.cacheRead, 5000, "a verified SDK subscription may omit the key source");
 		for (const info of [
 			{ apiProvider: "firstParty" },

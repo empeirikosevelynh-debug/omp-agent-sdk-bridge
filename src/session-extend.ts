@@ -53,6 +53,45 @@ export function sessionFileHasEntry(sessionId: string, cwd: string, uuid: string
 	});
 }
 
+/**
+ * The transcript entry that ends the newest request Claude Code sent for the session. A fork that
+ * resumes there (`resumeSessionAt`) and adds nothing sends that request again, byte for byte, also
+ * while its reply is being written or its tools run. Undefined for a session without entries.
+ *
+ * It is the entry before the newest reply, unless the reply has been answered since: then the next
+ * request is out and holds everything. The last `user` entry won't do, since Claude Code records the
+ * messages that arrive mid-turn after the tool results, as attachments.
+ */
+export function lastRequestEnd(sessionId: string, cwd: string): string | undefined {
+	interface Entry { type?: string; uuid?: string; parentUuid?: string | null; isSidechain?: boolean; message?: { id?: string; content?: unknown } }
+	let last: string | undefined;
+	let reply: Entry | undefined;
+	let prompted = false;
+	const calls = new Set<string>();
+	const results = new Set<string>();
+	for (const line of readFileSync(sessionPath(sessionId, cwd), "utf8").split("\n").reverse()) {
+		let entry: Entry;
+		// Blank, or cut off: Claude Code may be mid-write.
+		try { entry = JSON.parse(line); } catch { continue; }
+		if (!entry.uuid || entry.isSidechain) continue;
+		last ??= entry.uuid;
+		const blocks = Array.isArray(entry.message?.content) ? entry.message.content : [];
+		if (entry.type === "assistant") {
+			// Each block of a reply has an entry of its own, under the reply's message id.
+			if (reply && entry.message?.id !== reply.message?.id) break;
+			reply = entry;
+			for (const block of blocks) if (block?.type === "tool_use") calls.add(block.id);
+		} else if (entry.type === "user") {
+			const answers = blocks.filter((block) => block?.type === "tool_result");
+			for (const { tool_use_id } of answers) results.add(tool_use_id);
+			if (!reply && !answers.length) prompted = true;
+		}
+	}
+	if (!reply) return last;
+	const answered = calls.size ? [...calls].every((id) => results.has(id)) : prompted;
+	return answered ? last : reply.parentUuid ?? undefined;
+}
+
 /** A tool round of a running query, in OMP's messages and in Claude Code's records. */
 export interface ToolRound {
 	/** OMP messages through the assistant message whose tool calls the round answered. */

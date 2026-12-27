@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { extendCleanSession, latestRoundOnDisk, sessionFileBytes, sessionPath } from "../src/session-extend.ts";
+import { extendCleanSession, lastRequestEnd, latestRoundOnDisk, sessionFileBytes, sessionPath } from "../src/session-extend.ts";
 import { verifyWrittenSession } from "../src/session-verify.ts";
 import { convertPiMessages } from "../src/convert.ts";
 
@@ -214,4 +214,39 @@ test("verifyWrittenSession skips metadata records without sessionId and handles 
 	const emptyFile = join(ccDir, "verify-empty.jsonl");
 	writeFileSync(emptyFile, "");
 	assert.deepEqual(verifyWrittenSession(emptyFile, sid, 0), []);
+});
+
+test("the newest request ends before the reply to it, or with the answers to that reply once they are in", () => {
+	let id = 0;
+	const entry = (type, content, extra = {}) => ({ ...base, type, uuid: `e${++id}`, ...(content ? { message: { role: type, content, ...(type === "assistant" ? { id: extra.id } : {}) } } : {}) });
+	const text = (id) => entry("assistant", [{ type: "text", text: "working" }], { id });
+	const call = (id, tool) => entry("assistant", [{ type: "tool_use", id: tool, name: "bash", input: {} }], { id });
+	const result = (tool) => entry("user", [{ type: "tool_result", tool_use_id: tool, content: "ran" }]);
+	const prompt = () => entry("user", "do it");
+	const note = () => entry("attachment");
+	const system = () => entry("system");
+	const first = [prompt, note];
+	for (const [what, rounds, end] of [
+		["the first request is out", first, 1],
+		["its reply is being written", [...first, () => text("m1")], 1],
+		["its tools run", [...first, () => text("m1"), () => call("m1", "t1"), () => call("m1", "t2")], 1],
+		// Claude Code answers a call for an unknown tool by itself, before the reply's other calls are even written.
+		["one of its calls is answered", [...first, () => call("m1", "t1"), () => result("t1"), () => call("m1", "t2")], 1],
+		["all of its calls are answered", [...first, () => call("m1", "t1"), () => call("m1", "t2"), () => result("t2"), () => result("t1"), note], 6],
+		["the next tools run", [...first, () => call("m1", "t1"), () => result("t1"), note, () => call("m2", "t2")], 4],
+		["the turn is over", [...first, () => call("m1", "t1"), () => result("t1"), () => text("m2"), system], 3],
+		["the next prompt is out", [...first, () => text("m1"), system, prompt, note], 5],
+	]) {
+		id = 0;
+		let parentUuid = null;
+		const entries = rounds.map((make) => { const made = { ...make(), parentUuid }; parentUuid = made.uuid; return made; });
+		const lines = entries.map((r) => JSON.stringify(r));
+		mkdirSync(dirname(sessionPath(sid, cwd)), { recursive: true });
+		for (const tail of ["\n", '\n{"type":"assistant","uuid":"cut', `\n${JSON.stringify({ type: "mode" })}\n${JSON.stringify({ ...text("side"), isSidechain: true })}\n`]) {
+			writeFileSync(sessionPath(sid, cwd), lines.join("\n") + tail);
+			assert.equal(lastRequestEnd(sid, cwd), entries[end].uuid, what);
+		}
+	}
+	writeFileSync(sessionPath(sid, cwd), "");
+	assert.equal(lastRequestEnd(sid, cwd), undefined);
 });

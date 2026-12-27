@@ -443,7 +443,7 @@ function clearSessions(owner: BridgeSession, event: string): void {
 		owner.activeQueryContexts.clear();
 		debug(`${event}: clearing ${owner.sessions.size} session mirror(s)`);
 		for (const [key, state] of owner.sessions) {
-			if (isSideConversation(key)) removeMirror(state.sessionId, state.cwd);
+			if (key.includes(":side:")) removeMirror(state.sessionId, state.cwd);
 		}
 		owner.sessions.clear();
 		owner.pendingToolRecoveries.clear();
@@ -1421,8 +1421,7 @@ function adoptCopy(
 	// The first reply answers the copied request, so its signed thinking still fits. Later ones follow converted messages.
 	const tail = withoutSignedThinking(priorMessages, cursor + 1).slice(cursor);
 	try {
-		const resumeAt = tail.length ? appendToSession(sessionId, cwd, modelId,
-			(session) => convertAndImportMessages(session, tail, customToolNameToSdk, modelId)) : undefined;
+		const resumeAt = appendToSession(sessionId, cwd, modelId, (session) => convertAndImportMessages(session, tail, customToolNameToSdk, modelId));
 		const slot = sessionSlot(key);
 		if (slot.s) {
 			removeMirror(slot.s.sessionId, slot.s.cwd);

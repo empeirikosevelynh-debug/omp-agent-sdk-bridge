@@ -213,6 +213,8 @@ test("a request ends with the notes that CC adds after its last message, whether
 	writeCc(`${prompt}{"type":"assistant","uuid":"t1","parentUuid":"a3"`);
 	assert.equal(requestEnd(sid, cwd, "u2"), "a3", "the reply is still being written");
 	assert.equal(requestEnd(sid, cwd, "u1"), "a1", "an older request ends before its own reply");
+	writeCc(prompt + entry("user", "u3", "a3", { message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] } }));
+	assert.equal(requestEnd(sid, cwd, "u2"), "a3", "the user stopped it before the reply said anything");
 
 	// A message that comes in while a tool runs gets an entry of its own, which names the message it came from.
 	writeCc(prompt + entry("assistant", "t1", "a3", { message: { role: "assistant", id: "msg_2", content: [{ type: "tool_use", id: "toolu_a", name: "Read", input: {} }] } }) +
@@ -226,12 +228,12 @@ test("a request ends with the notes that CC adds after its last message, whether
 
 test("messages added to CC's session follow its last entry under the model that wrote them", () => {
 	const reply = [{ type: "thinking", thinking: "plan", signature: "signed" }, { type: "text", text: "half a rep" }];
-	const added = (messages) => {
-		const path = writeCc();
+	const added = (messages, more = "") => {
+		const path = writeCc(more);
 		const resumeAt = appendToSession(sid, cwd, "claude-opus-5-6", (session) => session.importMessages(messages));
 		const text = readFileSync(path, "utf-8");
-		assert.ok(text.startsWith(ccText), "CC's records are untouched");
-		return { resumeAt, records: text.slice(ccText.length).trim().split("\n").map(JSON.parse) };
+		assert.ok(text.startsWith(ccText + more), "CC's records are untouched");
+		return { resumeAt, records: text.slice(ccText.length).trim().split("\n").filter(Boolean).map(JSON.parse) };
 	};
 	const half = added([{ role: "assistant", content: reply }]);
 	assert.equal(half.resumeAt, undefined, "a session that ends with a reply is resumed as it is");
@@ -245,6 +247,13 @@ test("messages added to CC's session follow its last entry under the model that 
 	]);
 	assert.deepEqual(running.records.map((r) => r.type), ["assistant", "user"]);
 	assert.equal(running.resumeAt, running.records[1].uuid, "a session that ends with results is resumed at them");
+
+	const prompt = [
+		{ ...base, type: "user", uuid: "u2", parentUuid: "r1", message: { role: "user", content: "current question" } },
+		{ ...base, type: "attachment", uuid: "a2", parentUuid: "u2", attachment: { type: "environment" } },
+		{ type: "custom-title", sessionId: sid, uuid: "title", customTitle: "a copy's title" },
+	].map((record) => `${JSON.stringify(record)}\n`).join("");
+	assert.equal(added([], prompt).resumeAt, "a2", "a session that ends with a prompt is resumed at CC's notes on it");
 });
 
 test("verifyWrittenSession skips metadata records without sessionId and handles 0-record files", () => {

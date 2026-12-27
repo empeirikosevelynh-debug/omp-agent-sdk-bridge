@@ -137,30 +137,32 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 	test("OMP's side questions start with the conversation's latest request, word for word, so Claude reads it from the prompt cache", async (t) => {
 		const run = await runOmp(t, {
 			prompt, typed: [{ on: "wait", text: "TYPED-MEANWHILE" }], sideQuestions: true,
-			plan: { thinks: true, first: [bash("sleep 1")], tasks: [{ name: "Alpha", busy: 2 }], cut: { before: "-COMPLETE", pause: 1500 } },
+			plan: { thinks: 400, first: [bash("sleep 1")], tasks: [{ name: "Alpha", busy: 2 }], cut: { before: "-COMPLETE", pause: 1500 } },
 		});
 		completed(run);
 		assert.ok(partWith(run, "TYPED-MEANWHILE"));
+		// What OMP adds to the conversation: the reply so far, its reminder and the question.
+		const added = {
+			"after the turn": ["assistant thinking", "assistant text", "user text", "user text"],
+			"during a command": ["assistant thinking", "assistant tool_use", "user tool_result", "user text", "user text"],
+			"in the middle of a reply": ["assistant thinking", "assistant text", "user text", "user text"],
+			"while it thinks": ["user text", "user text"],
+		};
 		const about = (request) => `${agentOf(request)} ${askedOnTheSide(request)}`;
 		const questions = run.requests.filter(askedOnTheSide);
-		assert.deepEqual(questions.map(about).sort(), [
-			"Alpha after the turn", "Alpha during a command", "Alpha in the middle of a reply",
-			"Main after the turn", "Main during a command", "Main in the middle of a reply",
-		]);
+		assert.deepEqual(questions.map(about).sort(), ["Alpha", "Main"].flatMap((agent) => Object.keys(added).map((when) => `${agent} ${when}`)));
 		for (const question of questions) {
 			const latest = run.requests.slice(0, run.requests.indexOf(question)).findLast((request) => agentOf(request) === agentOf(question) && !askedOnTheSide(request));
 			const start = promptBlocks(latest);
-			const asked = promptBlocks(question);
-			assert.deepEqual(asked.slice(0, start.length), start, about(question));
+			const rest = promptBlocks(question);
+			assert.deepEqual(rest.splice(0, start.length), start, about(question));
 			// Another effort or thinking setting would lose the cached messages too.
 			assert.deepEqual([question.thinking, question.output_config], [latest.thinking, latest.output_config], about(question));
-			// Then OMP's additions: the reply so far, with the thinking that Claude signed, OMP's reminder and the question.
-			const [thinking, ...added] = asked.slice(start.length);
-			assert.match(thinking.signature, /^signed-/, about(question));
-			assert.deepEqual(added.map((block) => block.type), [
-				...askedOnTheSide(question) === "during a command" ? ["tool_use", "tool_result"] : ["text"], "text", "text",
-			], about(question));
-			if (added[1].type === "tool_result") assert.equal(added[1].content, "No result provided", "OMP's own words for a call that still runs");
+			assert.deepEqual(rest.map((block) => `${block.role} ${block.type}`), added[askedOnTheSide(question)], about(question));
+			for (const block of rest) {
+				if (block.type === "thinking") assert.match(block.signature, /^signed-/, about(question));
+				if (block.type === "tool_result") assert.equal(block.content, "No result provided", "OMP's own words for a call that still runs");
+			}
 		}
 	});
 

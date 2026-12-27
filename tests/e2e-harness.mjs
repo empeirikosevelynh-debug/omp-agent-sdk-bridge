@@ -77,7 +77,7 @@ const wireText = (block) => block.type === "tool_use" ? JSON.stringify(block.inp
  * - plan.cut: { before, error, pause }: the first reply with the text `before` breaks off there, because the connection
  *   drops or, with `error`, because the API reports that error, such as OVERLOADED. With `pause`, it goes on after so
  *   many milliseconds
- * - plan.thinks: every reply starts with signed thinking
+ * - plan.thinks: every reply starts with signed thinking, which takes so many milliseconds
  * - task.delay: milliseconds the subagent's first reply takes
  * - task.busy: seconds the subagent spends in its first tool call
  * - task.ask: the subagent messages Main before it finishes
@@ -141,7 +141,7 @@ export function orchestrator(plan) {
 	};
 	return (request) => {
 		const answer = reply(request);
-		if (plan.thinks && answer.blocks) answer.blocks.unshift({ type: "thinking", thinking: "Considering it.", signature: `signed-${++thoughts}` });
+		if (plan.thinks && answer.blocks) answer.blocks.unshift({ type: "thinking", thinking: "Considering it.", signature: `signed-${++thoughts}`, takes: plan.thinks });
 		if (!cut || !answer.blocks?.some((block) => wireText(block).includes(cut.before))) return answer;
 		const broken = { ...answer, cut };
 		cut = undefined;
@@ -192,7 +192,10 @@ async function mockApi(decide) {
 					return res.end();
 				} else return req.socket.destroy();
 			}
-			if (block.signature) send({ type: "content_block_delta", index, delta: { type: "signature_delta", signature: block.signature } });
+			if (block.signature) {
+				await new Promise((resolve) => { setTimeout(resolve, block.takes); });
+				send({ type: "content_block_delta", index, delta: { type: "signature_delta", signature: block.signature } });
+			}
 			send({ type: "content_block_stop", index });
 		}
 		send({ type: "message_delta", delta: { stop_reason: stop, stop_sequence: null }, usage: { output_tokens: 20 } });
@@ -221,8 +224,8 @@ after(async () => {
  * `prompt` is typed at the start. With `typed`, OMP stays open like its terminal UI, and each
  * entry ({ on, text }) is typed during the turn, once `on` happened: a tool name (that tool
  * started) or "<subagent> done".
- * With `sideQuestions`, every agent asks one of OMP's side questions whenever it runs a command, once while it writes
- * its report, and after its turn.
+ * With `sideQuestions`, every agent asks one of OMP's side questions whenever it runs a command, once while it thinks
+ * after that, once while it writes its report, and after its turn.
  * `config` is OMP's config.yml, `env` is added to the child's otherwise bare environment.
  */
 export async function runOmp(t, { prompt, plan, typed, sideQuestions, config = "", env = {}, timeout = 60_000 }) {
@@ -263,12 +266,15 @@ function askOnTheSide(pi) {
 	const ask = (ctx, when) => setTimeout(() => {
 		ctx.runEphemeralTurn({ promptText: "SIDE-QUESTION " + when }).catch((error) => console.error("A side question failed:", error));
 	});
-	let written = false;
+	let called = false;
+	const moments = { thinking_delta: "while it thinks", text_delta: "in the middle of a reply" };
 	pi.on("tool_execution_start", (event, ctx) => { if (event.toolName === "bash") ask(ctx, "during a command"); });
+	pi.on("tool_execution_end", () => { called = true; });
 	pi.on("message_update", (event, ctx) => {
-		if (written || event.assistantMessageEvent.type !== "text_delta") return;
-		written = true;
-		ask(ctx, "in the middle of a reply");
+		const { type } = event.assistantMessageEvent;
+		if (!called || !moments[type]) return;
+		ask(ctx, moments[type]);
+		delete moments[type];
 	});
 	pi.on("agent_end", (_event, ctx) => { ask(ctx, "after the turn"); });
 }

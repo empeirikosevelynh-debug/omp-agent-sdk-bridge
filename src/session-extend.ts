@@ -67,7 +67,8 @@ export function requestEnd(sessionId: string, cwd: string, uuid: string): string
 		if (end === undefined) {
 			// A message that arrived mid-turn gets an entry of its own, which names the message it came from.
 			if (entry.uuid === uuid || entry.attachment?.source_uuid === uuid) end = entry.uuid;
-		} else if (entry.type === "assistant") break;
+		// The reply, or Claude Code's note that the user stopped it.
+		} else if (entry.type === "assistant" || entry.type === "user") break;
 		else if (entry.uuid && entry.parentUuid === end) end = entry.uuid;
 	}
 	return end;
@@ -210,7 +211,7 @@ export function extendCleanSession<M extends { role?: string }>(
 
 /**
  * Adds messages to a session that Claude Code has written. Their replies carry `model`: Claude Code drops signed
- * thinking that another model wrote. If the session now ends with tool results, returns their entry to resume at;
+ * thinking that another model wrote. If the session doesn't end with a reply then, returns its last entry to resume at;
  * without it, Claude Code takes the turn for an interrupted one and puts a reply of its own before the next message.
  */
 export function appendToSession(sessionId: string, cwd: string, model: string, importMessages: (session: Session) => void): string | undefined {
@@ -219,6 +220,7 @@ export function appendToSession(sessionId: string, cwd: string, model: string, i
 	const session = new Session({ ...messages[0], sessionId, projectPath, jsonlPath, model, records: [...records], fileExists: true });
 	importMessages(session);
 	session.save();
-	const last = session.messages.at(-1);
-	return last?.type === "user" ? last.uuid : undefined;
+	// Only links of the conversation have a parent, unlike a copy's title.
+	const last = session.records.filter((record) => "parentUuid" in record).at(-1);
+	return last?.type === "assistant" ? undefined : last?.uuid as string | undefined;
 }

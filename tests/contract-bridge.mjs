@@ -2140,15 +2140,17 @@ console.log("ok   /btw follow-ups resume their mirror until the main conversatio
 		return [{ type: "tool_result", tool_use_id: id, content }];
 	};
 	const send = (history) => registered.streamSimple(model, { ...context, messages: history }, main).result();
-	/** Asks a question about `history`. Resolves with the answer, the SDK's options and what the resumed session said, if anything was sent. */
+	/** Asks a question about `history`. Resolves with the answer and, if anything was sent, the SDK's options, what the resumed session said and its last entry. */
 	const ask = async (name, history, { of = main, question = [reminder(), user("Q")], batch = [assistant("A"), success("A")], ...opts } = {}) => {
 		const before = queries.length;
-		let session;
+		let session, end;
 		const answer = await run(async function* () {
-			session = said(sessionPath(queries.at(-1).options.resume, cwd));
+			const path = sessionPath(queries.at(-1).options.resume, cwd);
+			session = said(path);
+			end = entriesOf(path).at(-1).uuid;
 			yield* batch;
 		}, { ...context, messages: [...history, ...question] }, { ...of, sessionId: `${of.sessionId}:side:${name}`, parentSessionId: of.sessionId, ...opts });
-		return { answer, session, options: queries[before]?.options };
+		return { answer, session, end, options: queries[before]?.options };
 	};
 
 	const prompt = [user("main question")];
@@ -2166,8 +2168,11 @@ console.log("ok   /btw follow-ups resume their mirror until the main conversatio
 	const oneOff = await ask("one-off", running);
 	assert.equal(oneOff.answer.content[0].text, "A", oneOff.answer.errorMessage);
 	assert.deepEqual(oneOff.session, ["main question", "note", "read", "No result provided"], "Claude Code's own entries, then the call that still runs");
-	assert.ok(oneOff.options.resumeSessionAt, "Claude Code would add a reply of its own after results that end a session");
+	assert.equal(oneOff.options.resumeSessionAt, oneOff.end, "without it, Claude Code would answer results that end a session by itself");
 	assert.equal(oneOff.options.forkSession, undefined);
+	const silent = await ask("silent", prompt);
+	assert.deepEqual(silent.session, ["main question", "note"], "nothing of the reply was shown yet");
+	assert.equal(silent.options.resumeSessionAt, silent.end, "so would it a prompt");
 	assert.deepEqual({ files: readdirSync(folder).sort(), size: statSync(file()).size }, before, "the copy is gone, and the conversation's own session untouched");
 	assert.equal(mainQuery.closed, false);
 
@@ -2244,7 +2249,12 @@ console.log("ok   /btw follow-ups resume their mirror until the main conversatio
 	assert.equal(refused.answer.errorMessage, "refused by a hook");
 	assert.equal(refused.options, undefined);
 	assert.deepEqual(readdirSync(folder).sort(), kept, "a refused question leaves no copy");
-	await runner.emit({ type: "session_switch", reason: "new" });
+	await new Promise((sent) => {
+		void ask("closing", [...prompt, reply], { of: bound, batch: (async function* () { sent(); await new Promise((settle) => { setTimeout(settle, 100); }); })() });
+	});
+	assert.equal(readdirSync(folder).length, kept.length + 1);
+	await runner.emit({ type: "session_shutdown" });
+	assert.deepEqual(readdirSync(folder).sort(), kept, "nor does one that OMP is closed on: the process can end before Claude Code does");
 }
 console.log("ok   side questions start from a copy of the conversation's latest request, and leave nothing behind");
 

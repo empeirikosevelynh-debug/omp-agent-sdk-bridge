@@ -3,7 +3,7 @@
 // dummy token and the local URL through its documented variables, and nothing from the
 // caller's environment. Tests read what reached the "model" from `requests`.
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -170,14 +170,20 @@ export async function runOmp(t, { prompt, plan, typed = [], config = "", env = {
 
 function run(command, args, { cwd, env, timeout, drive }) {
 	return new Promise((resolve, reject) => {
-		const child = spawn(command, args, { cwd, env, stdio: [drive ? "pipe" : "ignore", "pipe", "pipe"] });
+		// Claude Code and OMP's helpers can outlive OMP and write to the home again, so all of it ends together.
+		const windows = process.platform === "win32";
+		const child = spawn(command, args, { cwd, env, detached: !windows, stdio: [drive ? "pipe" : "ignore", "pipe", "pipe"] });
+		const end = () => {
+			if (windows) spawnSync("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore" });
+			else try { process.kill(-child.pid, "SIGKILL"); } catch { /* nothing is left */ }
+		};
 		let output = "";
-		const timer = setTimeout(() => { output += `\n[stopped after ${timeout} ms]`; child.kill("SIGKILL"); }, timeout);
+		const timer = setTimeout(() => { output += `\n[stopped after ${timeout} ms]`; end(); }, timeout);
 		child.stderr.on("data", (data) => { output += data; });
 		if (drive) drive(child, (line) => { output += line; });
 		else child.stdout.on("data", (data) => { output += data; });
 		child.on("error", reject);
-		child.on("close", (code) => { clearTimeout(timer); resolve({ code, output }); });
+		child.on("close", (code) => { clearTimeout(timer); end(); resolve({ code, output }); });
 	});
 }
 

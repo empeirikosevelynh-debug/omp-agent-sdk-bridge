@@ -218,11 +218,12 @@ test("verifyWrittenSession skips metadata records without sessionId and handles 
 
 test("the newest request ends before the reply to it, or with the answers to that reply once they are in", () => {
 	let id = 0;
-	const entry = (type, content, extra = {}) => ({ ...base, type, uuid: `e${++id}`, ...(content ? { message: { role: type, content, ...(type === "assistant" ? { id: extra.id } : {}) } } : {}) });
+	const entry = (type, content, extra = {}) => ({ ...base, type, uuid: `e${++id}`, ...(content ? { message: { role: type, content, ...extra } } : {}) });
 	const text = (id) => entry("assistant", [{ type: "text", text: "working" }], { id });
 	const call = (id, tool) => entry("assistant", [{ type: "tool_use", id: tool, name: "bash", input: {} }], { id });
 	const result = (tool) => entry("user", [{ type: "tool_result", tool_use_id: tool, content: "ran" }]);
 	const prompt = () => entry("user", "do it");
+	const lost = () => entry("assistant", [{ type: "text", text: "API Error: Connection lost mid-response." }], { id: "own", model: "<synthetic>" });
 	const note = () => entry("attachment");
 	const system = () => entry("system");
 	const first = [prompt, note];
@@ -232,6 +233,7 @@ test("the newest request ends before the reply to it, or with the answers to tha
 		["its tools run", [...first, () => text("m1"), () => call("m1", "t1"), () => call("m1", "t2")], 1],
 		// Claude Code answers a call for an unknown tool by itself, before the reply's other calls are even written.
 		["one of its calls is answered", [...first, () => call("m1", "t1"), () => result("t1"), () => call("m1", "t2")], 1],
+		["its tools run, and what followed the calls broke off", [...first, () => call("m1", "t1"), lost], 1],
 		["all of its calls are answered", [...first, () => call("m1", "t1"), () => call("m1", "t2"), () => result("t2"), () => result("t1"), note], 6],
 		["the next tools run", [...first, () => call("m1", "t1"), () => result("t1"), note, () => call("m2", "t2")], 4],
 		["the turn is over", [...first, () => call("m1", "t1"), () => result("t1"), () => text("m2"), system], 3],

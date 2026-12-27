@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const omp = join(root, "node_modules", "@oh-my-pi", "pi-coding-agent", "dist", "cli.js");
+const refreshTimer = join(dirname(fileURLToPath(import.meta.url)), "e2e-refresh-timer.mjs");
 
 const MODEL = "claude-bridge/claude-opus-5-6";
 /** Goes into every main prompt, so a request can be told apart from a subagent's. */
@@ -39,6 +40,10 @@ export const toolCalls = (request) => {
 		return { name, failed: Boolean(answer?.is_error), result: answer && blockText(answer) };
 	});
 };
+/** Everything a request asks Claude, apart from how long the reply may be. */
+export const asked = ({ max_tokens, metadata, userAgent, at, ...request }) => JSON.stringify(request);
+/** OMP keeps a prompt cache alive by sending the last request again, for one token of reply. */
+export const isRefresh = (request) => request.max_tokens === 1;
 export const toolNamed = (request, name) => (request.tools ?? []).find((tool) => tool.name === `mcp__custom-tools__${name}`);
 
 /** "Main", a subagent's name, or undefined for side requests such as titles. */
@@ -70,8 +75,10 @@ const wireText = (block) => block.type === "tool_use" ? JSON.stringify(block.inp
  * - plan.remark, task.remark: text after the `task` call, or after the subagent's `write` call
  * - plan.cut: { before, error }: the first reply with the text `before` breaks off there, because the connection
  *   drops or, with `error`, because the API reports that error, such as OVERLOADED
+ * - plan.refresh: { delay, error }: how the API answers cache refreshes, instead of at once with one token
  * - task.delay: milliseconds the subagent's first reply takes
  * - task.busy: seconds the subagent spends in its first tool call
+ * - task.first: tool calls the subagent makes before it reports, one per reply
  * - task.ask: the subagent messages Main before it finishes
  * - task.refused: the API refuses the subagent's requests with REFUSAL
  */
@@ -119,6 +126,7 @@ export function orchestrator(plan) {
 		if (!task) return { blocks: [say("medium")] };
 		if (task.refused) return { error: REFUSED };
 		if (text.includes(`FOLLOW-UP-${task.name}.`)) return { blocks: [say(`ANSWER-${task.name}.`)] };
+		if (task.first?.[calls.length]) return { blocks: [task.first[calls.length]] };
 		if (task.busy && !calls.length) {
 			busy.add(task.name);
 			return { blocks: [call("bash", { command: `sleep ${task.busy}` })] };
@@ -130,6 +138,7 @@ export function orchestrator(plan) {
 		return { delay: calls.length ? 0 : task.delay, blocks: [say(result(task))] };
 	};
 	return (request) => {
+		if (isRefresh(request)) return { blocks: [say("o")], ...plan.refresh };
 		const answer = reply(request);
 		if (!cut || !answer.blocks?.some((block) => wireText(block).includes(cut.before))) return answer;
 		const broken = { ...answer, cut };
@@ -138,8 +147,9 @@ export function orchestrator(plan) {
 	};
 }
 
-async function mockApi(decide) {
+async function mockApi(decide, promptTokens) {
 	const requests = [];
+	const cached = new Set();
 	const server = createServer(async (req, res) => {
 		const chunks = [];
 		for await (const chunk of req) chunks.push(chunk);
@@ -150,13 +160,15 @@ async function mockApi(decide) {
 		if (req.method !== "POST" || !req.url.startsWith("/v1/messages")) return json(req.method === "HEAD" ? 200 : 404, { type: "error", error: { type: "not_found_error", message: "mock" } });
 		if (req.url.includes("count_tokens")) return json(200, { input_tokens: 1000 });
 		const request = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-		const id = requests.push({ ...request, userAgent: req.headers["user-agent"] ?? "" });
+		const id = requests.push({ ...request, userAgent: req.headers["user-agent"] ?? "", at: Date.now() });
 		const { delay = 0, blocks, error, cut } = decide(request);
 		if (error) return json(400, { type: "error", error });
 		if (delay) await new Promise((resolve) => { setTimeout(resolve, delay); });
 		const content = blocks.map((block, i) => block.type === "tool_use" ? { ...block, id: `toolu_mock_${id}_${i}` } : block);
-		const stop = blocks.some((block) => block.type === "tool_use") ? "tool_use" : "end_turn";
-		const usage = { input_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 1 };
+		const stop = isRefresh(request) ? "max_tokens" : blocks.some((block) => block.type === "tool_use") ? "tool_use" : "end_turn";
+		const known = cached.has(asked(request));
+		cached.add(asked(request));
+		const usage = { input_tokens: 100, cache_creation_input_tokens: known ? 0 : promptTokens, cache_read_input_tokens: known ? promptTokens : 0, output_tokens: 1 };
 		const message = { id: `msg_mock_${id}`, type: "message", role: "assistant", model: request.model, content: [], stop_reason: null, stop_sequence: null, usage };
 		if (!request.stream) return json(200, { ...message, content, stop_reason: stop });
 		res.writeHead(200, { "content-type": "text/event-stream", "request-id": `req_mock_${id}` });
@@ -205,12 +217,19 @@ after(async () => {
  * entry ({ on, text }) is typed during the turn, once `on` happened: a tool name (that tool
  * started) or "<subagent> done".
  * `config` is OMP's config.yml, `env` is added to the child's otherwise bare environment.
+ * With `refreshAfter`, OMP refreshes a prompt cache after that many milliseconds, and the API reports
+ * prompts that are large enough for it: read from the cache if it saw the same request before, written if not.
+ * Once an agent's refresh arrives, the project has the file "refreshed-<agent>", so a command can wait for it.
  */
-export async function runOmp(t, { prompt, plan, typed, config = "", env = {}, timeout = 60_000 }) {
+export async function runOmp(t, { prompt, plan, typed, config = "", env = {}, refreshAfter, timeout = 60_000 }) {
 	const home = mkdtempSync(join(homes, "home-"));
-	const api = await mockApi(orchestrator(plan));
-	t.after(() => api.close());
 	const project = join(home, "project");
+	const answer = orchestrator(plan);
+	const api = await mockApi((request) => {
+		if (isRefresh(request)) writeFileSync(join(project, `refreshed-${agentOf(request)}`), "");
+		return answer(request);
+	}, refreshAfter ? 50_000 : 0);
+	t.after(() => api.close());
 	const temp = join(home, "tmp");
 	for (const dir of [project, temp, join(home, ".omp", "agent")]) mkdirSync(dir, { recursive: true });
 	writeFileSync(join(home, ".omp", "agent", "config.yml"), config);
@@ -222,14 +241,15 @@ export async function runOmp(t, { prompt, plan, typed, config = "", env = {}, ti
 		// Nothing may use the throwaway home for long once OMP has exited. Its background process isn't in its
 		// process tree, and by default waits 15 seconds for the session to come back.
 		OMP_DAEMON_IDLE_GRACE_MS: "200", OMP_DAEMON_RESUME_LEASE_GRACE_MS: "200", BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
-		ANTHROPIC_AUTH_TOKEN: "local-mock-only", ANTHROPIC_BASE_URL: api.url, ...env,
+		ANTHROPIC_AUTH_TOKEN: "local-mock-only", ANTHROPIC_BASE_URL: api.url, REFRESH_AFTER_MS: String(refreshAfter), ...env,
 	};
 	const git = (...args) => run("git", ["-c", "user.name=e2e", "-c", "user.email=e2e@example.invalid", ...args], { cwd: project, env: childEnv, timeout: 10_000 });
 	await git("init", "-q");
 	await git("add", ".");
 	await git("commit", "-qm", "init");
 
-	const args = [omp, "--approval-mode", "yolo", "-e", join(root, "src", "index.ts"), "--model", MODEL];
+	const extensions = [join(root, "src", "index.ts"), ...(refreshAfter ? [refreshTimer] : [])];
+	const args = [omp, "--approval-mode", "yolo", ...extensions.flatMap((path) => ["-e", path]), "--model", MODEL];
 	const { code, output } = typed
 		? await run("bun", [...args, "--mode", "rpc"], { cwd: project, env: childEnv, timeout, drive: rpcDriver(prompt, typed) })
 		: await run("bun", [...args, "-p", prompt], { cwd: project, env: childEnv, timeout });

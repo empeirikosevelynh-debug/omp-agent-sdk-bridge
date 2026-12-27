@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import { MAIN, OVERLOADED, REFUSAL, REFUSED, conversation, parts, runOmp, systemText, toolCalls, toolNamed } from "./e2e-harness.mjs";
+import { MAIN, OVERLOADED, REFUSAL, REFUSED, asked, conversation, isRefresh, parts, runOmp, systemText, toolCalls, toolNamed } from "./e2e-harness.mjs";
 
 const NOTICE = "User message: orchestration request.";
 const prompt = `orchestrate ${MAIN}: build the files`;
@@ -19,6 +19,17 @@ const completed = (run) => {
 };
 /** Twelve subagents, all busy at once: OMP runs eight on its main thread and hosts the others in worker threads, a few seconds later. */
 const twelve = (busy) => Array.from({ length: 12 }, (_, i) => ({ name: `Worker${String.fromCharCode(65 + i)}`, busy }));
+/**
+ * Two tool calls, the second of which runs until the agent's prompt cache was refreshed, for 30 seconds at most, and `more` seconds after
+ * that. OMP gives a refresh up if there is no reply yet, and the first one can take long, because Claude Code has to start for it.
+ */
+const untilRefreshed = (agent, more = 0) => [bash("true"), bash(`for i in {1..120}; do [ -e refreshed-${agent} ] && break; sleep 0.25; done; sleep ${more}`)];
+/** An agent's cache refreshes, each with the agent's last request before it and the first one after it. */
+const refreshesOf = (requests) => requests.flatMap((refresh, i) => isRefresh(refresh) ? [{
+	refresh,
+	last: requests.slice(0, i).findLast((request) => !isRefresh(request)),
+	next: requests.slice(i).find((request) => !isRefresh(request)),
+}] : []);
 /** How often the main agent dispatched subagents. */
 const dispatches = (run) => parts(run.main.at(-1)).filter((part) => part.type === "tool_use" && part.text.includes("SHARED-CONTEXT")).length;
 /** The conversation part that carries `text`, in the first main request that has it. */
@@ -160,6 +171,38 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 
 	test("a second wave leaves the busy subagents of the first one running", async (t) => {
 		completed(await runOmp(t, { prompt, plan: { tasks: twelve(8), second: { after: 8, tasks: [{ name: "Late" }] } }, timeout: 90_000 }));
+	});
+
+	test("while a tool runs, OMP keeps the prompt cache of every subagent alive, in worker threads too", async (t) => {
+		const tasks = twelve().map((task) => ({ ...task, first: untilRefreshed(task.name) }));
+		const run = await runOmp(t, { prompt, plan: { tasks }, refreshAfter: 2000, timeout: 90_000 });
+		completed(run);
+		for (const { name } of tasks) {
+			const refreshes = refreshesOf(run.of(name));
+			assert.ok(refreshes.length > 0, `${name} gets a refresh`);
+			// The cache holds what was sent before, so a refresh has to be the same request again.
+			for (const { refresh, last } of refreshes) assert.equal(asked(refresh), asked(last), name);
+		}
+	});
+
+	test("a tool's result doesn't wait for a refresh that is still being answered", async (t) => {
+		const run = await runOmp(t, { prompt, plan: { first: untilRefreshed("Main"), refresh: { delay: 20_000 }, tasks: [{ name: "Alpha" }] }, refreshAfter: 2000 });
+		completed(run);
+		const [{ refresh, last, next }] = refreshesOf(run.main);
+		assert.equal(asked(refresh), asked(last));
+		assert.ok(next.at - refresh.at < 10_000, `the result went out after ${next.at - refresh.at} ms`);
+	});
+
+	test("a refresh that Anthropic won't serve from the plan isn't repeated, and the work goes on", async (t) => {
+		const run = await runOmp(t, { prompt, plan: { first: untilRefreshed("Main", 5), refresh: { error: REFUSED }, tasks: [{ name: "Alpha" }] }, refreshAfter: 2000 });
+		completed(run);
+		const refreshes = refreshesOf(run.main);
+		assert.ok(refreshes.some(({ refresh, next }) => next.at - refresh.at > 4000), "OMP had the time for another one");
+		for (const { refresh, last } of refreshes) {
+			// Claude Code itself sends a request that got HTTP 400 several times, all at once.
+			const since = refresh.at - refreshes.find((other) => other.last === last).refresh.at;
+			assert.ok(since < 1500, `another refresh after ${since} ms`);
+		}
 	});
 
 	test("a reply that breaks off after its `task` call goes on from there", async (t) => {

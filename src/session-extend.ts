@@ -63,7 +63,7 @@ export function sessionFileHasEntry(sessionId: string, cwd: string, uuid: string
  * messages that arrive mid-turn after the tool results, as attachments.
  */
 export function lastRequestEnd(sessionId: string, cwd: string): string | undefined {
-	interface Entry { type?: string; uuid?: string; parentUuid?: string | null; isSidechain?: boolean; message?: { id?: string; content?: unknown } }
+	interface Entry { type?: string; uuid?: string; parentUuid?: string | null; isSidechain?: boolean; message?: { id?: string; model?: string; content?: unknown } }
 	let last: string | undefined;
 	let reply: Entry | undefined;
 	let prompted = false;
@@ -74,6 +74,8 @@ export function lastRequestEnd(sessionId: string, cwd: string): string | undefin
 		// Blank, or cut off: Claude Code may be mid-write.
 		try { entry = JSON.parse(line); } catch { continue; }
 		if (!entry.uuid || entry.isSidechain) continue;
+		// Written by Claude Code itself, for example when it lost the connection in the middle of a reply.
+		if (entry.message?.model === "<synthetic>") continue;
 		last ??= entry.uuid;
 		const blocks = Array.isArray(entry.message?.content) ? entry.message.content : [];
 		if (entry.type === "assistant") {

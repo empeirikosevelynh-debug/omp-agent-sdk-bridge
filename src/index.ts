@@ -833,9 +833,9 @@ async function runCacheWarm(
 			output.stopReason = "aborted";
 			output.errorMessage = "Operation aborted";
 		}
+		const { input, output: generated, cacheRead, cacheWrite } = output.usage;
+		debug(`cache-warm: ${output.stopReason} cacheRead=${cacheRead} cacheWrite=${cacheWrite} output=${generated}${output.errorMessage ? ` error=${output.errorMessage}` : ""}`);
 		if (startedAt !== undefined) {
-			const { input, output: generated, cacheRead, cacheWrite } = output.usage;
-			debug(`cache-warm: ${output.stopReason} cacheRead=${cacheRead} cacheWrite=${cacheWrite} output=${generated}`);
 			recordCall({ ts: startedAt, kind: "warm", model: model.id, session: recipe.sessionKey.slice(-8),
 				input, output: generated, cacheRead, cacheWrite, ...(output.stopReason === "stop" ? {} : { aborted: true }) },
 				sameJournal && owner.warmRecipe === recipe ? recipe.sessionKey : undefined);
@@ -2364,6 +2364,8 @@ function streamClaudeAgentSdk(registration: BridgeSession, model: Model<any>, co
 	let dispatchEpoch = owner?.epoch;
 	const fail = (error: unknown) => {
 		const reason = options?.signal?.aborted || owner?.closed || owner?.epoch !== dispatchEpoch ? "aborted" : "error";
+		// OMP only stops refreshing after this, and shows nobody why.
+		if (options?.cacheReplay) debug(`cache-warm: not sent: ${errorMessage(error)}`);
 		stream.push({ type: "error", reason, error: newAssistantOutput(model, "", reason, reason === "aborted" ? "Operation aborted" : errorMessage(error)) });
 		markStreamComplete(stream);
 		stream.end();

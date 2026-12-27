@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSyn
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mock } from "bun:test";
-import { createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
+import { createSdkMcpServer, forkSession } from "@anthropic-ai/claude-agent-sdk";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
@@ -27,6 +27,7 @@ let eagerPrompt = false;
 const queries = [];
 mock.module("@anthropic-ai/claude-agent-sdk", () => ({
 	createSdkMcpServer,
+	forkSession,
 	query({ options, prompt }) {
 		options.stderr?.("fixture-private-stderr");
 		const closed = Promise.withResolvers();
@@ -3342,7 +3343,8 @@ console.log("ok   OMP tool intent labels do not interrupt an unsaved tool round"
 			const mirror = readFileSync(file, "utf8");
 			assert.match(mirror, /Reading both parts\./);
 			assert.match(mirror, /first result/);
-			assert.doesNotMatch(mirror, /toolu_second|no tool result recorded|original_signature/);
+			assert.match(mirror, /"tool_use_id":"toolu_second","content":"No result provided","is_error":true/);
+			assert.doesNotMatch(mirror, /no tool result recorded|original_signature/);
 			appendFileSync(file, JSON.stringify({ type: "marker", note: "unchanged topic" }) + "\n");
 			messages = [success("Still reading.")];
 			assert.equal(await aside("And now?"), "Still reading.");

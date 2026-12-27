@@ -7,7 +7,7 @@
 import { randomUUID } from "crypto";
 import { closeSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync } from "fs";
 import { dirname } from "path";
-import { getSessionPath, normalizeProjectPath, openSession, serializeRecord, type Session } from "cc-session-io";
+import { getSessionPath, normalizeProjectPath, openSession, serializeRecord, Session } from "cc-session-io";
 import { convertPiMessages } from "./convert.js";
 
 export function sessionPath(sessionId: string, cwd: string): string {
@@ -51,6 +51,26 @@ export function sessionFileHasEntry(sessionId: string, cwd: string, uuid: string
 		if (!line.includes(uuid)) return false;
 		try { return JSON.parse(line).uuid === uuid; } catch { return false; }
 	});
+}
+
+/**
+ * The last transcript entry of a request, found by the message `uuid` it ended with. Claude Code adds entries of its
+ * own after that message, such as its environment note. Undefined while it hasn't written them.
+ */
+export function requestEnd(sessionId: string, cwd: string, uuid: string): string | undefined {
+	let end: string | undefined;
+	for (const line of readFileSync(sessionPath(sessionId, cwd), "utf8").split("\n")) {
+		if (!line || (end === undefined && !line.includes(uuid))) continue;
+		let entry: { type?: string; uuid?: string; parentUuid?: string | null; attachment?: { source_uuid?: string } };
+		// Claude Code may be mid-write.
+		try { entry = JSON.parse(line); } catch { continue; }
+		if (end === undefined) {
+			// A message that arrived mid-turn gets an entry of its own, which names the message it came from.
+			if (entry.uuid === uuid || entry.attachment?.source_uuid === uuid) end = entry.uuid;
+		} else if (entry.type === "assistant") break;
+		else if (entry.uuid && entry.parentUuid === end) end = entry.uuid;
+	}
+	return end;
 }
 
 /** A tool round of a running query, in OMP's messages and in Claude Code's records. */
@@ -186,4 +206,19 @@ export function extendCleanSession<M extends { role?: string }>(
 	importTail(session, rest, results);
 	session.save();
 	return { sessionId: targetId, cleanBytes: sessionFileBytes(targetId, cwd), keptRecords, totalRecords: session.records.length, convertedMessages: tail.length };
+}
+
+/**
+ * Adds messages to a session that Claude Code has written. Their replies carry `model`: Claude Code drops signed
+ * thinking that another model wrote. If the session now ends with tool results, returns their entry to resume at;
+ * without it, Claude Code takes the turn for an interrupted one and puts a reply of its own before the next message.
+ */
+export function appendToSession(sessionId: string, cwd: string, model: string, importMessages: (session: Session) => void): string | undefined {
+	const { messages, records, projectPath, jsonlPath } = openSession({ sessionId, projectPath: cwd, claudeDir: process.env.CLAUDE_CONFIG_DIR });
+	// openSession() takes no model. The first message has the other fields that new entries repeat, such as `version`.
+	const session = new Session({ ...messages[0], sessionId, projectPath, jsonlPath, model, records: [...records], fileExists: true });
+	importMessages(session);
+	session.save();
+	const last = session.messages.at(-1);
+	return last?.type === "user" ? last.uuid : undefined;
 }

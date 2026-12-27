@@ -13,14 +13,14 @@ import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-c
 import * as ompSettings from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgImagesBlockImages } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { convertToLlm, replaceLlmImagesWithText } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { createSdkMcpServer, query, type AccountInfo, type McpSdkServerConfigWithInstance, type Query, type SDKMessage, type SDKRateLimitInfo, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
+import { createSdkMcpServer, forkSession, query, type AccountInfo, type McpSdkServerConfigWithInstance, type Query, type SDKMessage, type SDKRateLimitInfo, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, ContentBlockParam, MessageParam } from "@anthropic-ai/sdk/resources";
 import { wrap } from "@oh-my-pi/pi-tui/text/width";
 import { getAgentDir, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
 import { clearStreamingPartialJson, getStreamingPartialJson, kStreamingLastParseLen, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { createSession, deleteSession, getClaudeDir, repairToolPairing, type Session } from "cc-session-io";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { extendCleanSession as _extendCleanSession, sessionFileBytes, sessionFileHasEntry, sessionPath, writeNewMirror, type ToolRound } from "./session-extend.js";
+import { appendToSession, extendCleanSession as _extendCleanSession, requestEnd, sessionFileBytes, sessionFileHasEntry, sessionPath, writeNewMirror, type ToolRound } from "./session-extend.js";
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
 import { dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
@@ -321,6 +321,9 @@ interface SessionState {
 	// Claude Code's transcript entry for finalAssistant: a fork resumes up to it,
 	// so anything appended to the file after the turn stays out of the fork.
 	finalUuid?: string;
+	// The latest request that got a reply: the SDK's id of the message it ended with, and
+	// how many of OMP's messages it held. A side question copies the file up to there.
+	request?: { uuid: string; cursor: number };
 }
 
 type SdkOptions = NonNullable<Parameters<typeof query>[0]["options"]>;
@@ -1119,8 +1122,8 @@ interface SyncResult {
 	preserveSharedSession?: boolean;
 	/** Resume `sessionId` as a new session (forkSession): a copy of another key's conversation. */
 	fork?: boolean;
-	/** With fork: the transcript entry to resume up to (resumeSessionAt). */
-	forkAt?: string;
+	/** The transcript entry to resume up to (resumeSessionAt). */
+	resumeAt?: string;
 }
 
 /**
@@ -1174,6 +1177,21 @@ function debugSessionPaths(label: string, cwd: string, jsonlPath: string): void 
 	debug(`${label}: env.CLAUDE_CONFIG_DIR=${process.env.CLAUDE_CONFIG_DIR ?? "(unset)"} HOME=${process.env.HOME ?? "(unset)"}`);
 }
 
+/** Whether OMP's history no longer starts with what the session's file holds, its final reply included. */
+function hasDiverged(state: SessionState, priorLength: number, history: readonly string[]): boolean {
+	const matchesFinal = (fp: string) =>
+		state.finalAssistant === fp || (state.finalAssistantAlt?.includes(fp) ?? false);
+	return priorLength < state.cursor ||
+		!historyMatches(state.history, history, state.cursor) ||
+		(state.finalAssistant !== undefined && (priorLength === state.cursor || !matchesFinal(history[state.cursor])));
+}
+
+/** For the ledger: the session's next request can't read what its last one wrote. */
+function noteRewrittenHistory(key: string): void {
+	const { lastCalls, rewrittenSessions } = bridgeSession();
+	if (lastCalls.has(key)) rewrittenSessions.set(key, "OMP changed the outbound conversation history");
+}
+
 // Two semantic paths:
 //   REUSE — pi's history is in sync with the existing sharedSession (or drifted
 //     only by the trailing final-assistant message that pi appends after
@@ -1211,18 +1229,9 @@ function syncSharedSession(
 ): SyncResult {
 	const slot = sessionSlot(key);
 	if (slot.s && slot.s.cwd !== cwd) slot.s = null;
-	if (slot.s && !replaceActiveQuery) {
-		const state = slot.s;
-		const matchesFinal = (fp: string) =>
-			state.finalAssistant === fp || (state.finalAssistantAlt?.includes(fp) ?? false);
-		if (priorMessages.length < state.cursor ||
-			!historyMatches(state.history, history, state.cursor) ||
-			(state.finalAssistant !== undefined &&
-				(priorMessages.length === state.cursor || !matchesFinal(history[state.cursor])))) {
-			slot.s = { ...state, needsRebuild: true, cleanBytes: undefined, cleanCursor: undefined, toolRounds: undefined, completed: false };
-			const { lastCalls, rewrittenSessions } = bridgeSession();
-			if (lastCalls.has(key)) rewrittenSessions.set(key, "OMP changed the outbound conversation history");
-		}
+	if (slot.s && !replaceActiveQuery && hasDiverged(slot.s, priorMessages.length, history)) {
+		slot.s = { ...slot.s, needsRebuild: true, cleanBytes: undefined, cleanCursor: undefined, toolRounds: undefined, completed: false };
+		noteRewrittenHistory(key);
 	}
 	let bytes: number | undefined;
 	if (slot.s) {
@@ -1274,7 +1283,7 @@ function syncSharedSession(
 		historyMatches(forkSource.history, history, forkSource.cursor) &&
 		sessionFileHasEntry(forkSource.sessionId, cwd, forkSource.finalUuid)) {
 		debug(`syncResult: path=fork from=${forkSource.sessionId.slice(0, 8)} priors=${priorMessages.length}`);
-		return { sessionId: forkSource.sessionId, path: "fork", fork: true, forkAt: forkSource.finalUuid };
+		return { sessionId: forkSource.sessionId, path: "fork", fork: true, resumeAt: forkSource.finalUuid };
 	}
 
 	// REBUILD path
@@ -1359,6 +1368,67 @@ function extendCleanSession(
 		return { sessionId: result.sessionId, path: "extend" };
 	} catch (e) {
 		debug("extendCleanSession failed, falling back to a full rebuild");
+		return undefined;
+	}
+}
+
+/** A copy of a session's file, holding OMP's first `cursor` messages. */
+interface SessionCopy { sessionId: string; cursor: number }
+
+/**
+ * Copies a conversation through its latest request, for a side question about it. Claude Code's own entries repeat
+ * that request exactly, so the question reads it from the prompt cache. A session converted from OMP's messages
+ * matches it no further than the system prompt. Undefined if there is no such request, or OMP has changed it since.
+ */
+async function copyLatestRequest(parent: SessionState, history: readonly string[], cwd: string): Promise<SessionCopy | undefined> {
+	const { request, sessionId } = parent;
+	if (!request || parent.cwd !== cwd || !historyMatches(parent.history, history, request.cursor)) return undefined;
+	try {
+		let end = requestEnd(sessionId, cwd, request.uuid);
+		// Claude Code writes its entries a moment after it reports them.
+		for (let tries = 0; end === undefined && tries < 10; tries++) {
+			await new Promise((resolve) => { setTimeout(resolve, 50); });
+			end = requestEnd(sessionId, cwd, request.uuid);
+		}
+		if (end !== undefined) {
+			const copy = await forkSession(sessionId, { dir: cwd, upToMessageId: end });
+			return { sessionId: copy.sessionId, cursor: request.cursor };
+		}
+	} catch { /* The question gets a rebuilt session instead. */ }
+	debug(`could not copy session ${sessionId.slice(0, 8)} for a side question`);
+	return undefined;
+}
+
+/**
+ * Makes a copy the session of a side question, with what OMP's question holds beyond the copied request, such as the
+ * reply being written. Falls back to a rebuild on any failure.
+ */
+function useCopy(
+	copy: SessionCopy,
+	key: string,
+	priorMessages: Context["messages"],
+	cwd: string,
+	history: readonly string[],
+	customToolNameToSdk: Map<string, string>,
+	modelId: string,
+): SyncResult | undefined {
+	const { sessionId, cursor } = copy;
+	// The first reply answers the copied request, so its signed thinking still fits. Later ones follow converted messages.
+	const tail = withoutSignedThinking(priorMessages, cursor + 1).slice(cursor);
+	try {
+		const resumeAt = tail.length ? appendToSession(sessionId, cwd, modelId,
+			(session) => convertAndImportMessages(session, tail, customToolNameToSdk, modelId)) : undefined;
+		const slot = sessionSlot(key);
+		if (slot.s) {
+			removeMirror(slot.s.sessionId, slot.s.cwd);
+			noteRewrittenHistory(key);
+		}
+		slot.s = { sessionId, cursor: priorMessages.length, cwd, history, cleanBytes: sessionFileBytes(sessionId, cwd), cleanCursor: priorMessages.length };
+		debug(`syncResult: path=fork sessionId=${sessionId.slice(0, 8)} copied ${cursor} msgs, converted ${tail.length}`);
+		return { sessionId, path: "fork", resumeAt };
+	} catch {
+		debug("could not extend a copied session, falling back to a full rebuild");
+		removeMirror(sessionId, cwd);
 		return undefined;
 	}
 }
@@ -2121,6 +2191,14 @@ async function consumeQuery(
 		else queryCtx.unreadAgentUuids.clear();
 		turnOver = false;
 	};
+	// The SDK's id of the last message that the next request holds.
+	let requestUuid: string | undefined;
+	const noteRequest = () => {
+		const mirror = sessionSlot(queryCtx.sessionKey ?? DEFAULT_SESSION_KEY).s;
+		// While a steer waits, or in a second turn of the query, OMP's history can be ahead of the request.
+		if (!requestUuid || turnOver || queryCtx.pendingSteerUuids.size || mirror?.sessionId !== queryCtx.mirrorSessionId) return;
+		mirror.request = { uuid: requestUuid, cursor: queryCtx.history.length };
+	};
 
 	for await (const message of sdkQuery) {
 		if (wasAborted() || queryCtx.extraUsageBlocked) break;
@@ -2132,6 +2210,7 @@ async function consumeQuery(
 			if (message.event.type === "message_start") {
 				completed = false;
 				queryCtx.brokenBatch = false;
+				noteRequest();
 				replyStarted(message.user_message_uuids);
 			}
 		}
@@ -2172,6 +2251,7 @@ async function consumeQuery(
 			queryCtx.brokenBatch = false;
 			continue;
 		}
+		if (message.type === "user" && !message.parent_tool_use_id && message.uuid) requestUuid = message.uuid;
 		// Claude Code took in a steer: it no longer blocks closing the input.
 		if (message.type === "user" && "isReplay" in message && message.isReplay && message.uuid) {
 			if (queryCtx.pendingSteerUuids.delete(message.uuid)) completed = false;
@@ -2614,7 +2694,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	}
 	pendingToolRecoveries.delete(sessionKey);
 
-	const start = promptStart(context.messages, persistent);
+	let start = promptStart(context.messages, persistent);
 	const memoryKey = !persistent && (hosted || ctx?.sessionManager) && !sideRequest && !autoLearnCapture
 		? createHash("sha256").update(JSON.stringify([
 			model.id, cwd, choice === "none", thinking.disabled, thinking.display, promptParts, context.tools, providerSettings,
@@ -2655,6 +2735,19 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 
 	// --- Fresh query ---
 
+	// A side question starts from a copy of its conversation, unless its own session still fits.
+	const parent = sideRequest && !replacement && choice !== "none" ? owner.sessions.get(parentSessionId) : undefined;
+	let copy: SessionCopy | undefined;
+	if (parent && (!slot.s || slot.s.needsRebuild || slot.s.cwd !== cwd || hasDiverged(slot.s, start, history))) {
+		const copyEpoch = owner.epoch;
+		copy = await copyLatestRequest(parent, history, cwd);
+		if (options?.signal?.aborted || owner.epoch !== copyEpoch) {
+			if (copy) removeMirror(copy.sessionId, cwd);
+			throw new Error("Session ended before dispatch");
+		}
+		if (copy) start = Math.max(start, copy.cursor);
+	}
+
 	// Routing and teardown own this context by identity, even between back-to-back turns.
 	const queryCtx = new QueryContext();
 	queryCtx.sessionKey = sessionKey;
@@ -2694,8 +2787,9 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		env = childEnv(runtime, { maxOutputTokens: maxTokens, conversation: true });
 		if (persistent) {
 			let prior = start === context.messages.length ? context.messages : context.messages.slice(0, start);
+			const copied = copy && useCopy(copy, sessionKey, prior, cwd, history, customToolNameToSdk, cliModel);
 			if (snapshot) prior = withoutSignedThinking(prior, snapshot.unsignedFrom);
-			syncResult = syncSharedSession(prior, cwd, customToolNameToSdk, cliModel, sessionKey, replacement !== undefined, history, forkSource);
+			syncResult = copied ?? syncSharedSession(prior, cwd, customToolNameToSdk, cliModel, sessionKey, replacement !== undefined, history, forkSource);
 		} else {
 			if (start !== 0 || lastMsgRole !== "user") {
 				throw new Error("claude-bridge: this continuation needs a transcript, but OMP session persistence is off or unavailable.");
@@ -2707,7 +2801,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		failTurn(queryCtx, sessionKey, errorMessage(error));
 		return stream;
 	}
-	const { sessionId: resumeSessionId, fork, forkAt } = syncResult;
+	const { sessionId: resumeSessionId, fork, resumeAt } = syncResult;
 	if (forkSource && !fork && !autoLearnCapture) discardWarmRecipe(owner);
 	// Private captures and one-off side requests must not retain their mirrors.
 	// A continued side conversation (/btw follow-ups) keeps its own.
@@ -2778,7 +2872,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		extraArgs: { "replay-user-messages": null },
 		...thinkingOptions(thinking),
 		...(mcpServers ? { mcpServers, toolAliases } : {}),
-		...(resumeSessionId ? { resume: resumeSessionId, ...(fork ? { forkSession: true, resumeSessionAt: forkAt } : {}) } : {}),
+		...(resumeSessionId ? { resume: resumeSessionId, ...(fork ? { forkSession: true } : {}), ...(resumeAt ? { resumeSessionAt: resumeAt } : {}) } : {}),
 		...(freshSessionId ? { sessionId: freshSessionId } : {}),
 		...(!persistent ? { persistSession: false } : {}),
 		...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
@@ -3038,7 +3132,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 			if (slot.s?.completed && slot.s.sessionId === queryCtx.mirrorSessionId && queryCtx.turnOutput) {
 				if (isInvisibleReply(queryCtx.turnOutput)) {
 					// No UUID or clean checkpoint survives a loader dropping this reply.
-					slot.s = { sessionId: slot.s.sessionId, cursor: queryCtx.history.length, cwd, history: queryCtx.history, needsRebuild: true };
+					slot.s = { sessionId: slot.s.sessionId, cursor: queryCtx.history.length, cwd, history: queryCtx.history, needsRebuild: true, request: slot.s.request };
 				} else {
 					slot.s.finalAssistant = messageFingerprint(queryCtx.turnOutput);
 					slot.s.finalUuid = queryCtx.lastAssistantUuid;

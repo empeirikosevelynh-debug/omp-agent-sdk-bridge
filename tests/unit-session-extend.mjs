@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { extendCleanSession, latestRoundOnDisk, sessionFileBytes, sessionPath } from "../src/session-extend.ts";
+import { appendToSession, extendCleanSession, latestRoundOnDisk, requestEnd, sessionFileBytes, sessionPath } from "../src/session-extend.ts";
 import { verifyWrittenSession } from "../src/session-verify.ts";
 import { convertPiMessages } from "../src/convert.ts";
 
@@ -200,6 +200,51 @@ test("extendCleanSession keeps all parallel toolResults when a steer is interlea
 	assert.equal(steerRec.message.role, "user");
 	assert.equal(steerRec.message.content, "interleaved steer");
 	assert.equal(replyRec.message.role, "assistant");
+});
+
+test("a request ends with the notes that CC adds after its last message, whether or not the reply is written yet", () => {
+	const line = (record) => `${JSON.stringify(record)}\n`;
+	const entry = (type, uuid, parentUuid, rest) => line({ ...base, type, uuid, parentUuid, ...rest });
+	const prompt = entry("user", "u2", "r1", { message: { role: "user", content: "current question" } }) +
+		line({ type: "queue-operation", sessionId: sid, note: "after u2" }) +
+		entry("attachment", "a2", "u2", { attachment: { type: "environment" } }) + entry("attachment", "a3", "a2", { attachment: { type: "date" } });
+	writeCc();
+	assert.equal(requestEnd(sid, cwd, "u2"), undefined, "CC has not written the prompt yet");
+	writeCc(`${prompt}{"type":"assistant","uuid":"t1","parentUuid":"a3"`);
+	assert.equal(requestEnd(sid, cwd, "u2"), "a3", "the reply is still being written");
+	assert.equal(requestEnd(sid, cwd, "u1"), "a1", "an older request ends before its own reply");
+
+	// A message that comes in while a tool runs gets an entry of its own, which names the message it came from.
+	writeCc(prompt + entry("assistant", "t1", "a3", { message: { role: "assistant", id: "msg_2", content: [{ type: "tool_use", id: "toolu_a", name: "Read", input: {} }] } }) +
+		entry("user", "u3", "t1", { message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_a", content: "ok" }] } }) +
+		entry("attachment", "a4", "u3", { attachment: { type: "queued_command", source_uuid: "steer", prompt: "and this" } }) +
+		entry("attachment", "a5", "a4", { attachment: { type: "queued_command", source_uuid: "report", prompt: "a subagent's report" } }));
+	assert.equal(requestEnd(sid, cwd, "u2"), "a3", "the reply ends the request before it");
+	assert.equal(requestEnd(sid, cwd, "u3"), "a5");
+	assert.equal(requestEnd(sid, cwd, "steer"), "a5");
+});
+
+test("messages added to CC's session follow its last entry under the model that wrote them", () => {
+	const reply = [{ type: "thinking", thinking: "plan", signature: "signed" }, { type: "text", text: "half a rep" }];
+	const added = (messages) => {
+		const path = writeCc();
+		const resumeAt = appendToSession(sid, cwd, "claude-opus-5-6", (session) => session.importMessages(messages));
+		const text = readFileSync(path, "utf-8");
+		assert.ok(text.startsWith(ccText), "CC's records are untouched");
+		return { resumeAt, records: text.slice(ccText.length).trim().split("\n").map(JSON.parse) };
+	};
+	const half = added([{ role: "assistant", content: reply }]);
+	assert.equal(half.resumeAt, undefined, "a session that ends with a reply is resumed as it is");
+	assert.equal(half.records.length, 1);
+	const [{ parentUuid, sessionId, version, message }] = half.records;
+	assert.deepEqual([parentUuid, sessionId, version, message.model, message.content], ["r1", sid, "2.1.308", "claude-opus-5-6", reply]);
+
+	const running = added([
+		{ role: "assistant", content: [...reply, { type: "tool_use", id: "toolu_a", name: "Read", input: {} }] },
+		{ role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_a", content: "No result provided", is_error: true }] },
+	]);
+	assert.deepEqual(running.records.map((r) => r.type), ["assistant", "user"]);
+	assert.equal(running.resumeAt, running.records[1].uuid, "a session that ends with results is resumed at them");
 });
 
 test("verifyWrittenSession skips metadata records without sessionId and handles 0-record files", () => {

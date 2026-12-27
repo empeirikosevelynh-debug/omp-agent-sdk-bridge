@@ -13,9 +13,9 @@ export function isSideConversation(sessionKey: string): boolean {
 }
 
 /**
- * A working aside copies the main conversation mid-batch, so its last reply can hold calls
- * without results: leave those out. Signed thinking from `unsignedFrom` on was signed over
- * another history and cannot be imported.
+ * A working aside copies the main conversation mid-batch, so its last reply can hold calls without results. OMP's own
+ * providers answer those with the words used here, so that Claude sees what is still running. Without a copy of the
+ * session, signed thinking from `unsignedFrom` on was signed over another history and cannot be imported.
  */
 export function sideSnapshot(messages: Context["messages"]) {
 	const boundary = messages.findIndex(isSideRequestStart);
@@ -25,11 +25,15 @@ export function sideSnapshot(messages: Context["messages"]) {
 	const reply = messages[last];
 	if (reply?.role !== "assistant") return { messages, unsignedFrom: end };
 	const answered = new Set(messages.slice(last + 1, end).map(message => message.role === "toolResult" && message.toolCallId));
-	const content = reply.content.filter(block => block.type !== "toolCall" || answered.has(block.id));
-	if (content.length === reply.content.length) return { messages, unsignedFrom: end };
-	const snapshot = messages.slice();
-	snapshot[last] = { ...reply, content };
-	return { messages: snapshot, unsignedFrom: last };
+	const open = reply.content.filter(block => block.type === "toolCall").filter(call => !answered.has(call.id));
+	if (!open.length) return { messages, unsignedFrom: end };
+	let next = last + 1;
+	while (messages[next]?.role === "toolResult") next++;
+	const missing = open.map(call => ({
+		role: "toolResult" as const, toolCallId: call.id, toolName: call.name, isError: true, timestamp: reply.timestamp,
+		content: [{ type: "text" as const, text: "No result provided" }],
+	}));
+	return { messages: [...messages.slice(0, next), ...missing, ...messages.slice(next)], unsignedFrom: last };
 }
 
 /** For import only: history matching compares the signed replies OMP holds. */

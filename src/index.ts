@@ -340,6 +340,14 @@ interface WarmRecipe {
 	cancel?: () => void;
 }
 
+/**
+ * What a session in one of OMP's worker threads tells the main thread, which serves its requests.
+ * OMP mirrors the signal there: it aborts when the session ends, and also when its thread dies.
+ * The threads can run different versions of the bridge, so a change here needs a new name in the
+ * hook's answer (`claudeBridgeSession`).
+ */
+interface HostedSession { id: string; saved: boolean; ended: AbortSignal }
+
 const DEFAULT_SESSION_KEY = "default";
 class BridgeSession {
 	askClaudeToolName?: string;
@@ -359,19 +367,85 @@ class BridgeSession {
 	epoch = 0;
 	closed = false;
 	detached?: BridgeSession;
+	/** Aborted by `clearSessions`, for a main thread that can't see this session's events. */
+	ended = new AbortController();
+	/** Set on the main thread for a session that runs in a worker thread. There is no `ctx` for it here. */
+	hosted?: HostedSession;
 
 	constructor(readonly provider: ProviderBinding, readonly isDetached = false) {}
+
+	/** Runs a turn in the copy of this module that created the owner, whichever copy OMP called. */
+	serve(...turn: Parameters<typeof streamOwnedTurn>) {
+		return bridgeScope.run(this, () => streamOwnedTurn(...turn));
+	}
 }
 
 const bridgeScope = new AsyncLocalStorage<BridgeSession>();
 let testSession: BridgeSession | undefined;
 /** The most recent detached (no OMP session) owner, so tests can inspect its mirrors. */
 let lastDetachedSession: BridgeSession | undefined;
-// The host invokes the binding's hook in this scope. Replacing the payload
-// cannot change which runner executes the hook.
-const bindingScope = new AsyncLocalStorage<{ owner?: BridgeSession }>();
-type NotifyDispatch = () => Promise<void>;
+// OMP can load this module more than once on a thread: an isolated subagent gets a copy of its own,
+// and the copy that registered last receives every session's requests. So the copies share how to
+// find a request's owner, and the turn runs in the owner's copy (`serve`).
+//
+// When the bridge is updated while OMP runs, the copies can be two versions. They work together as
+// long as they agree on this object and on the members of an owner that `streamClaudeAgentSdk` uses.
+// A version that changes either needs a new key. It then takes the other's sessions for hosted ones
+// (HostedSession) and rebuilds them from OMP's history. Versions up to 1.2.0 know neither way: beside
+// one of them, sessions can't continue until OMP restarts.
+interface SharedBindings {
+	// The host invokes the binding's hook in this scope. Replacing the payload
+	// cannot change which runner executes the hook.
+	bindingScope: AsyncLocalStorage<{ owner?: BridgeSession }>;
+	/** Owners of the sessions in worker threads, by OMP's session id. */
+	hostedSessions: Map<string, BridgeSession>;
+}
+const { bindingScope, hostedSessions } = ((globalThis as Record<symbol, unknown>)[Symbol.for("omp-agent-sdk-bridge/bindings")] ??=
+	{ bindingScope: new AsyncLocalStorage(), hostedSessions: new Map() }) as SharedBindings;
+type NotifyDispatch = () => Promise<unknown>;
 const byProviderState = new WeakMap<object, BridgeSession>();
+
+/** The owner of a session in a worker thread, found by what its hook answered. */
+function hostedOwner(registration: BridgeSession, answer: unknown): BridgeSession | undefined {
+	const hosted = (answer as { claudeBridgeSession?: HostedSession } | undefined)?.claudeBridgeSession;
+	if (!(hosted?.ended instanceof AbortSignal)) return undefined;
+	const known = hostedSessions.get(hosted.id);
+	const owner = known ?? new BridgeSession(registration.provider);
+	owner.hosted = hosted;
+	if (known) return owner;
+	owner.askClaudeToolName = registration.askClaudeToolName;
+	hostedSessions.set(hosted.id, owner);
+	const end = () => {
+		hostedSessions.delete(hosted.id);
+		owner.closed = true;
+		clearSessions(owner, "hosted session ended");
+	};
+	if (hosted.ended.aborted) end();
+	else hosted.ended.addEventListener("abort", end, { once: true });
+	return owner;
+}
+
+/** Stops what runs for the session and forgets its mirrors: it ended, or another one took its place. */
+function clearSessions(owner: BridgeSession, event: string): void {
+	owner.ended.abort();
+	bridgeScope.run(owner, () => {
+		owner.epoch++;
+		discardWarmRecipe(owner);
+		owner.warmBlocked = false;
+		for (const stop of owner.stopQueries) stop();
+		owner.stopQueries.clear();
+		owner.activeQueryContexts.clear();
+		debug(`${event}: clearing ${owner.sessions.size} session mirror(s)`);
+		for (const [key, state] of owner.sessions) {
+			if (isSideConversation(key)) removeMirror(state.sessionId, state.cwd);
+		}
+		owner.sessions.clear();
+		owner.pendingToolRecoveries.clear();
+		owner.lastCalls.clear();
+		owner.rewrittenSessions.clear();
+		owner.rolledBackSessions.clear();
+	});
+}
 
 function bridgeSession(): BridgeSession {
 	return bridgeScope.getStore() ?? (testSession ??= new BridgeSession({ settings: {}, longContext: longContextFor({}), models: [] }, true));
@@ -2281,15 +2355,17 @@ function streamClaudeAgentSdk(registration: BridgeSession, model: Model<any>, co
 		markStreamComplete(stream);
 		stream.end();
 	};
-	const notify: NotifyDispatch | undefined = options?.onPayload && (async () => {
+	const binding: { owner?: BridgeSession } = {};
+	const notify: NotifyDispatch | undefined = options?.onPayload && (() => bindingScope.run(binding, async () => {
 		options.signal?.throwIfAborted();
 		// The SDK owns the wire payload. Until this hook identifies the owner,
 		// report only the OMP request, not another binding's effective CLI model.
 		const payload = owner ? { model: runtimeForModel(model, owner.provider).cliModelId } : { requestedModel: model.id };
-		await options.onPayload!(payload, model, options.signal);
+		const answer = await options.onPayload!(payload, model, options.signal);
 		options.signal?.throwIfAborted();
 		if (owner?.epoch !== dispatchEpoch) throw new Error("Session ended before dispatch");
-	});
+		return answer;
+	}));
 	const run = (dispatch?: NotifyDispatch) => {
 		options?.signal?.throwIfAborted();
 		if (owner?.closed) throw new Error("Session ended");
@@ -2299,12 +2375,11 @@ function streamClaudeAgentSdk(registration: BridgeSession, model: Model<any>, co
 		}
 		const session = owner ?? registration.detached!;
 		if (!owner) lastDetachedSession = session;
-		return bridgeScope.run(session, () => streamOwnedTurn(model, context, options, stream, dispatch));
+		return session.serve(model, context, options, stream, dispatch);
 	};
 	if (notify && !owner && !options?.signal?.aborted) {
-		const binding: { owner?: BridgeSession } = {};
-		void bindingScope.run(binding, notify).then(() => {
-			owner = binding.owner;
+		void notify().then((answer) => {
+			owner = binding.owner ?? hostedOwner(registration, answer);
 			dispatchEpoch = owner?.epoch;
 			if (providerState && owner) byProviderState.set(providerState, owner);
 			return run();
@@ -2317,7 +2392,7 @@ function streamClaudeAgentSdk(registration: BridgeSession, model: Model<any>, co
 
 async function streamOwnedTurn(model: Model<any>, context: Context, options: SimpleStreamOptions | undefined, stream: AssistantMessageEventStream, dispatch?: NotifyDispatch): Promise<AssistantMessageEventStream> {
 	const owner = bridgeSession();
-	const { ctx, activeQueryContexts, pendingToolRecoveries } = owner;
+	const { ctx, hosted, activeQueryContexts, pendingToolRecoveries } = owner;
 	const { settings: providerSettings } = owner.provider;
 	const sessionKey = (options as { sessionId?: string } | undefined)?.sessionId ?? DEFAULT_SESSION_KEY;
 	const lastMsg = context.messages[context.messages.length - 1];
@@ -2325,7 +2400,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	const unsupportedChoice = choice !== undefined && choice !== "auto" && choice !== "none";
 	const parentSessionId = options?.parentSessionId;
 	const sideRequest = !!parentSessionId && sessionKey.startsWith(`${parentSessionId}:side:`);
-	const persistent = ctx?.sessionManager
+	const persistent = hosted ? hosted.saved : ctx?.sessionManager
 		? Boolean(ctx.sessionManager.getSessionFile())
 		: owner.isDetached && !options?.providerSessionState && !options?.onPayload;
 	// Older OMP warmers signal replay with maxTokens: 1 alone. Never run a stale replay as a normal prompt.
@@ -2496,7 +2571,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	pendingToolRecoveries.delete(sessionKey);
 
 	const start = promptStart(context.messages, persistent);
-	const memoryKey = !persistent && ctx?.sessionManager && !sideRequest && !autoLearnCapture
+	const memoryKey = !persistent && (hosted || ctx?.sessionManager) && !sideRequest && !autoLearnCapture
 		? createHash("sha256").update(JSON.stringify([
 			model.id, cwd, choice === "none", thinking.disabled, thinking.display, promptParts, context.tools, providerSettings,
 		])).digest("hex") : undefined;
@@ -3283,23 +3358,6 @@ export default async function (pi: ExtensionAPI) {
 		.map((m) => cacheSeconds ? { ...m, promptCache: { short: cacheSeconds, long: cacheSeconds } } : m);
 
 	const owner = new BridgeSession({ settings: providerSettings, longContext, models });
-	const clearSessions = (event: string) => bridgeScope.run(owner, () => {
-		owner.epoch++;
-		discardWarmRecipe(owner);
-		owner.warmBlocked = false;
-		for (const stop of owner.stopQueries) stop();
-		owner.stopQueries.clear();
-		owner.activeQueryContexts.clear();
-		debug(`${event}: clearing ${owner.sessions.size} session mirror(s)`);
-		for (const [key, state] of owner.sessions) {
-			if (isSideConversation(key)) removeMirror(state.sessionId, state.cwd);
-		}
-		owner.sessions.clear();
-		owner.pendingToolRecoveries.clear();
-		owner.lastCalls.clear();
-		owner.rewrittenSessions.clear();
-		owner.rolledBackSessions.clear();
-	});
 	let authNoticeShown = false;
 	const askPrivacy = new WeakMap<object, ompSettings.Settings>();
 	// Older OMP releases may not export this policy module; only delegation fails closed.
@@ -3321,17 +3379,29 @@ export default async function (pi: ExtensionAPI) {
 			ctx.ui?.notify?.(notice, "warning");
 		}
 	});
-	pi.on("before_provider_request", (_event, ctx) => {
+	pi.on("before_provider_request", (event, ctx) => {
 		const binding = bindingScope.getStore();
-		if (!binding) return;
-		owner.ctx ??= ctx;
-		binding.owner = owner;
+		if (binding) {
+			owner.ctx ??= ctx;
+			binding.owner = owner;
+			return undefined;
+		}
+		// Without the scope, the question comes from another thread: this session runs in a worker.
+		// Nothing but the answer gets back there, so it says whose request this is.
+		if (ctx.model?.provider !== PROVIDER_ID) return undefined;
+		if (owner.ended.signal.aborted && !owner.closed) owner.ended = new AbortController();
+		const claudeBridgeSession: HostedSession = {
+			id: ctx.sessionManager.getSessionId(),
+			saved: Boolean(ctx.sessionManager.getSessionFile()),
+			ended: owner.ended.signal,
+		};
+		return { ...event.payload as object, claudeBridgeSession };
 	});
-	pi.on("session_switch", (event) => clearSessions(`session_switch:${event.reason}`));
-	pi.on("session_branch", () => clearSessions("session_branch"));
+	pi.on("session_switch", (event) => clearSessions(owner, `session_switch:${event.reason}`));
+	pi.on("session_branch", () => clearSessions(owner, "session_branch"));
 	pi.on("session_shutdown", () => {
 		owner.closed = true;
-		clearSessions("session_shutdown");
+		clearSessions(owner, "session_shutdown");
 		owner.ctx = undefined;
 	});
 

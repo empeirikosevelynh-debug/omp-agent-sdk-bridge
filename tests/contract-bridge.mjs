@@ -1302,6 +1302,8 @@ console.log("ok   live effort updates keep saved and unsaved queries; model or m
 			assert.equal(queries.at(-1).options.model, cliModel, "the initiating session still chooses the SDK model");
 		}
 		assert.deepEqual(payloads, [{ requestedModel: model.id }, { requestedModel: model.id }]);
+		await run([success("next dispatch")], context, sessions[0].options);
+		assert.deepEqual(payloads.at(-1), { model: `${model.id}[1m]` });
 	} finally {
 		for (const { runner } of sessions) await runner.emit({ type: "session_shutdown" });
 		applyExtensionProviders(parent);
@@ -2613,6 +2615,175 @@ if (!AXES["prompt-cache-refresh"]) {
 	assert.equal(parentQuery.closed, true);
 }
 console.log("ok   OMP parent, child and sibling lifecycle events close only their own parked query");
+// OMP can load the bridge more than once, and can run a session on another thread. Whichever
+// registration a request reaches, the session it belongs to continues in its own query.
+const bindCopy = (factory) => bindPreparedExtensions([{ ...prepared[0], factory }], agentDir);
+/** Asks for a tool in a new query, which then waits for the result and replies with it. */
+async function openToolRound(send, id) {
+	messages = async function* (closed) {
+		const { mcpServers } = queries.at(-1).options;
+		yield toolRequest(id);
+		const result = await Promise.race([closed, withToolClient(mcpServers["custom-tools"], (client) =>
+			client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(5000) }))]);
+		yield success(result.content[0].text);
+	};
+	const call = await send(context);
+	assert.equal(call.stopReason, "toolUse", call.errorMessage);
+	const query = queries.at(-1);
+	const history = { ...context, messages: [...context.messages, call, toolResult(id, `result of ${id}`)] };
+	return { query, async finish() {
+		const before = queries.length;
+		const answer = await send(history);
+		assert.equal(answer.content[0]?.text, `result of ${id}`, answer.errorMessage);
+		assert.equal(queries.length, before, "the result goes to the waiting query");
+		await new Promise(setImmediate);
+		return { ...history, messages: [...history.messages, answer, { role: "user", content: "next", timestamp: 4 }] };
+	} };
+}
+/** Sends the next prompt, which has to resume the conversation of `query`. */
+async function followUp(send, history, { options: { resume, sessionId = resume } }) {
+	messages = [success("followed up")];
+	const answer = await send(history);
+	assert.equal(answer.content[0]?.text, "followed up", answer.errorMessage);
+	assert.ok(sessionId);
+	assert.equal(queries.at(-1).options.resume, sessionId);
+	await new Promise(setImmediate);
+}
+{
+	const directory = join(agentDir, "journal-copies");
+	const { default: secondFactory } = await import("../src/index.ts?copy=isolated");
+	assert.notEqual(secondFactory, extension);
+	const second = await bindCopy(secondFactory);
+	const main = await hostBinding(parent, SessionManager.create(agentDir, directory));
+	const isolated = await hostBinding(second, SessionManager.create(agentDir, directory));
+	let provider = registered;
+	const from = ({ options }) => (ctx) => provider.streamSimple(model, ctx, options).result();
+	const parentRound = await openToolRound(from(main), "toolu_copy_parent");
+	provider = providerFor(second);
+	const isolatedRound = await openToolRound(from(isolated), "toolu_copy_isolated");
+	const history = await parentRound.finish();
+	await followUp(from(main), history, parentRound.query);
+	provider = registered;
+	await followUp(from(isolated), await isolatedRound.finish(), isolatedRound.query);
+
+	provider = providerFor(second);
+	const lastRound = await openToolRound(from(main), "toolu_copy_last");
+	await isolated.runner.emit({ type: "session_shutdown" });
+	assert.equal(lastRound.query.closed, false, "the other copy's session ended, not this one");
+	await lastRound.finish();
+	const { stopReason } = await from(isolated)(context);
+	assert.equal(stopReason, "aborted", "an ended session stays ended in both copies");
+	/** The copies that ran a session's turns, by the module ID that starts their debug lines. */
+	const copiesServing = ({ options }) => [...new Set(readFileSync(debugPath, "utf8").split("\n")
+		.filter((line) => line.includes(`session=${options.sessionId}`)).map((line) => line.match(/^\[.+?\] \[(\w+)\]/)[1]))];
+	assert.equal(copiesServing(main).length, 1);
+	assert.equal(copiesServing(isolated).length, 1);
+	assert.notDeepEqual(copiesServing(main), copiesServing(isolated));
+
+	// A version that shares other bindings can't use this copy's queries, but can take the session over.
+	const key = Symbol.for("omp-agent-sdk-bridge/bindings");
+	const bindings = globalThis[key];
+	delete globalThis[key];
+	const { default: otherVersion } = await import("../src/index.ts?copy=other-version");
+	globalThis[key] = bindings;
+	provider = providerFor(await bindCopy(otherVersion));
+	messages = [success("taken over")];
+	const answer = await from(main)(history);
+	assert.equal(answer.content[0]?.text, "taken over", answer.errorMessage);
+	const { sessionPath } = await import("../src/session-extend.ts");
+	assert.match(readFileSync(sessionPath(queries.at(-1).options.resume, agentDir), "utf8"), /result of toolu_copy_parent/);
+	await main.runner.emit({ type: "session_shutdown" });
+}
+console.log("ok   two loaded copies of the bridge keep serving each session from the copy that owns it");
+{
+	const { RpcLink } = await import("@oh-my-pi/pi-coding-agent/thread/rpc");
+	const { proxyStreamSimple, toWireMirrorBatch } = await import("@oh-my-pi/pi-coding-agent/thread/services/model-registry-mirror");
+	const projects = join(process.env.CLAUDE_CONFIG_DIR, "projects");
+	let provider = registered;
+	/** A session in a worker thread: its requests, and the main thread's calls to its hook, cross OMP's link. */
+	const hostInWorker = async (manager) => {
+		const { port1, port2 } = new MessageChannel();
+		const link = (name, port) => new RpcLink({
+			send: (frame) => port.postMessage(frame),
+			listen: (receive) => {
+				port.onmessage = ({ data }) => receive(data);
+				return () => port.close();
+			},
+		}, { name });
+		const mainThread = link("main", port1), worker = link("worker", port2);
+		mainThread.handle("stream", (...request) =>
+			toWireMirrorBatch({ changes: [{ kind: "register", config: provider }] }, registry).changes[0].config.streamOnMain(...request));
+		worker.handle("settle", () => {});
+		const session = await hostBinding(await bind(), manager);
+		const streamSimple = proxyStreamSimple((...request) => worker.call("stream", ...request));
+		return {
+			...session,
+			send: (ctx) => streamSimple(model, ctx, session.options).result(),
+			/** Resolves once the main thread has seen all that the worker sent before. */
+			settle: () => mainThread.call("settle"),
+			exit: () => mainThread.close("worker exited"),
+		};
+	};
+	const directory = join(agentDir, "journal-hosted");
+	const manager = SessionManager.create(agentDir, directory);
+	const first = await hostInWorker(manager);
+	const other = await hostInWorker(SessionManager.create(agentDir, directory));
+	const firstRound = await openToolRound(first.send, "toolu_hosted_first");
+	assert.match(firstRound.query.options.env.CLAUDE_AGENT_SDK_CLIENT_APP, /^omp-agent-sdk-bridge\//);
+	const otherRound = await openToolRound(other.send, "toolu_hosted_other");
+	// Another subagent starts and registers the provider again, from another copy of the bridge.
+	const second = await bindCopy((await import("../src/index.ts?copy=isolated")).default);
+	provider = providerFor(second);
+	const history = await firstRound.finish();
+	await followUp(first.send, history, firstRound.query);
+	provider = registered;
+
+	const lastRound = await openToolRound(first.send, "toolu_hosted_last");
+	await first.runner.emit({ type: "session_shutdown" });
+	await first.settle();
+	assert.equal(lastRound.query.closed, true, "the end of the session reaches the main thread");
+	assert.equal(otherRound.query.closed, false);
+	const before = queries.length;
+	assert.equal((await first.send(context)).stopReason, "aborted");
+	assert.equal(queries.length, before, "an ended session sends nothing");
+	const revived = await hostInWorker(manager);
+	messages = [success("revived")];
+	const answer = await revived.send(history);
+	assert.equal(answer.content[0]?.text, "revived", answer.errorMessage);
+	assert.ok(queries.at(-1).options.resume, "OMP can wake it again, with its history");
+	messages = [overage, success("unexpected overage reply")];
+	assert.match((await revived.send(context)).errorMessage, /Extra Usage/);
+	await otherRound.finish();
+	const crashed = await openToolRound(other.send, "toolu_hosted_crash");
+	other.exit();
+	assert.equal(crashed.query.closed, true, "so does the end of its thread");
+
+	const beforeFiles = readdirSync(projects, { recursive: true }).sort();
+	const unsaved = await hostInWorker(SessionManager.inMemory(agentDir));
+	const upTo5s = (event) => Promise.race([event, new Promise((resolve) => { setTimeout(resolve, 5000).unref(); })]);
+	messages = async function* (closed, input) {
+		yield success("not saved");
+		await upTo5s(input.next());
+		yield success("still the same query");
+		await upTo5s(closed);
+	};
+	const reply = await unsaved.send(context);
+	const query = queries.at(-1);
+	const next = { ...context, messages: [...context.messages, reply, { role: "user", content: "next", timestamp: 4 }] };
+	const followed = await unsaved.send(next);
+	assert.equal(followed.content[0]?.text, "still the same query", followed.errorMessage);
+	assert.equal(queries.at(-1), query);
+	assert.equal(query.options.persistSession, false);
+	assert.deepEqual(readdirSync(projects, { recursive: true }).sort(), beforeFiles, "a session OMP doesn't save leaves no transcript");
+	await unsaved.runner.emit({ type: "session_shutdown" });
+	await unsaved.settle();
+	assert.equal(query.closed, true);
+
+	const payload = { fixture: "another provider's request" };
+	assert.equal(await revived.options.onPayload(payload, { ...model, provider: "anthropic" }), payload);
+	for (const { exit } of [first, revived, unsaved]) exit();
+}
+console.log("ok   sessions in worker threads keep their own conversation until they or their thread end");
 {
 	const { readdirSync } = await import("node:fs");
 	const binding = await bind();

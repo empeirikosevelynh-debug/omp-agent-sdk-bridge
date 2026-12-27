@@ -15,6 +15,8 @@ const completed = (run) => {
 	assert.equal(run.code, 0, run.output);
 	assert.match(run.output, /ORCHESTRATION-COMPLETE/);
 };
+/** Twelve subagents: OMP runs up to eight at once on its main thread and hosts the others in worker threads. */
+const twelve = (hosted = {}) => Array.from({ length: 12 }, (_, i) => ({ name: `Worker${String.fromCharCode(65 + i)}`, ...(i < 8 ? {} : hosted) }));
 /** The conversation part that carries `text`, in the first main request that has it. */
 const partWith = (run, text) => run.main.flatMap(parts).find((part) => part.type !== "tool_use" && part.text.includes(text));
 
@@ -98,7 +100,14 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 	});
 
 	test("more subagents than OMP keeps on its main thread all report back", async (t) => {
-		const tasks = Array.from({ length: 12 }, (_, i) => ({ name: `Worker${String.fromCharCode(65 + i)}` }));
-		completed(await runOmp(t, { prompt, plan: { tasks }, timeout: 90_000 }));
+		completed(await runOmp(t, { prompt, plan: { tasks: twelve() }, timeout: 90_000 }));
+	});
+
+	test("each of them answers a message sent after its result", { todo: "the ones in worker threads can't continue their conversation" }, async (t) => {
+		completed(await runOmp(t, { prompt, plan: { tasks: twelve(), followUp: true }, timeout: 90_000 }));
+	});
+
+	test("a second wave leaves the busy subagents of the first one running", { todo: "a new subagent registers the provider again, and the ones in worker threads lose their open tool call" }, async (t) => {
+		completed(await runOmp(t, { prompt, plan: { tasks: twelve({ busy: 8 }), second: [{ name: "Late" }] }, timeout: 90_000 }));
 	});
 });

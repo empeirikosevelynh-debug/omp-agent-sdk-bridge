@@ -51,12 +51,25 @@ const call = (name, input) => ({ type: "tool_use", name: `mcp__custom-tools__${n
  * result and says ORCHESTRATION-COMPLETE, and subagents that write one file each.
  * - plan.first: tool call the main agent makes before it dispatches
  * - plan.meanwhile: tool call it makes once while subagents run, instead of waiting
+ * - plan.second: tasks it dispatches once the busy ones are busy and the others have reported
+ * - plan.followUp: with every result in, it sends each subagent another message and waits for the answers
  * - task.delay: milliseconds the subagent's first reply takes
+ * - task.busy: seconds the subagent spends in its first tool call
  * - task.ask: the subagent messages Main before it finishes
  * - task.refused: the API refuses the subagent's requests with REFUSAL
  */
 export function orchestrator(plan) {
-	const result = (task) => task.refused ? REFUSAL : `RESULT-${task.name}`;
+	const result = (task) => task.refused ? REFUSAL : `RESULT-${task.name}.`;
+	const allTasks = [...plan.tasks, ...(plan.second ?? [])];
+	const busy = new Set();
+	const dispatch = (tasks) => ({ blocks: [call("task", {
+		context: "# Goal\nSHARED-CONTEXT for every subagent",
+		tasks: tasks.map((task) => ({
+			name: task.name, agent: task.agent ?? "task", solutionSpace: "one fix",
+			...(task.isolated ? { isolated: true } : {}),
+			task: `# Target\n${task.name.toLowerCase()}.txt\n# Change\nSUBTASK-${task.name}\n# Acceptance\nfile exists; skip gates and formatters`,
+		})),
+	})] });
 	return (request) => {
 		const agent = agentOf(request);
 		const text = conversation(request);
@@ -66,23 +79,30 @@ export function orchestrator(plan) {
 			if (plan.first && !calls.length) return { blocks: [plan.first] };
 			if (!called("task").length) {
 				if (plan.trigger && !text.includes(plan.trigger)) return { blocks: [say("Nothing to orchestrate yet.")] };
-				return { blocks: [call("task", {
-					context: "# Goal\nSHARED-CONTEXT for every subagent",
-					tasks: plan.tasks.map((task) => ({
-						name: task.name, agent: task.agent ?? "task", solutionSpace: "one fix",
-						...(task.isolated ? { isolated: true } : {}),
-						task: `# Target\n${task.name.toLowerCase()}.txt\n# Change\nSUBTASK-${task.name}\n# Acceptance\nfile exists; skip gates and formatters`,
-					})),
-				})] };
+				return dispatch(plan.tasks);
 			}
 			const heard = parts(request).filter((part) => part.type !== "tool_use").map((part) => part.text).join("\n");
-			if (plan.tasks.every((task) => heard.includes(result(task)))) return { blocks: [say("ORCHESTRATION-COMPLETE")] };
+			if (plan.second && called("task").length < 2) {
+				const ready = plan.tasks.every((task) => task.busy ? busy.has(task.name) : heard.includes(result(task)));
+				if (ready || calls.length > 30) return dispatch(plan.second);
+				return { blocks: [call("bash", { command: "sleep 1" })] };
+			}
+			if (allTasks.every((task) => heard.includes(result(task)))) {
+				const silent = plan.followUp ? allTasks.filter((task) => !heard.includes(`ANSWER-${task.name}.`)) : [];
+				if (!silent.length) return { blocks: [say("ORCHESTRATION-COMPLETE")] };
+				if (!called("write").length) return { blocks: silent.map((task) => call("write", { path: `agent://${task.name}`, content: `FOLLOW-UP-${task.name}.` })) };
+			}
 			if (plan.meanwhile && !calls.some((block) => JSON.stringify(block.input) === JSON.stringify(plan.meanwhile.input))) return { blocks: [plan.meanwhile] };
 			return { blocks: [calls.length < 30 ? call("wait", {}) : say("GAVE-UP")] };
 		}
-		const task = plan.tasks.find((candidate) => candidate.name === agent);
+		const task = allTasks.find((candidate) => candidate.name === agent);
 		if (!task) return { blocks: [say("medium")] };
 		if (task.refused) return { refusal: REFUSAL };
+		if (text.includes(`FOLLOW-UP-${task.name}.`)) return { blocks: [say(`ANSWER-${task.name}.`)] };
+		if (task.busy && !calls.length) {
+			busy.add(task.name);
+			return { blocks: [call("bash", { command: `sleep ${task.busy}` })] };
+		}
 		if (toolNamed(request, "write") && !calls.length) {
 			return { delay: task.delay, blocks: [call("write", { path: `${task.name.toLowerCase()}.txt`, content: `made by ${task.name}\n` })] };
 		}

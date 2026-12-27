@@ -25,6 +25,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Run each tool call once and give it its own result, also when Claude uses OMP's short tool name, as the `orchestrate` instructions do, or a name that doesn't exist. OMP ran calls that Claude Code had refused, and other calls in the same reply could get their results.
 - Give Claude long tool output as OMP sends it. Claude Code cut a failed command's output at 10,000 characters and replaced other results over 50,000 with a short preview.
 - Don't let a low `MCP_TOOL_TIMEOUT` of your own cut off OMP's tools. After the first cut, no tool worked for the rest of the turn.
+- Read the conversation from the prompt cache when OMP asks Claude something on the side: `/btw`, how far each subagent is, a guess at your next message, a recap or a title. Before, each of these questions wrote the whole conversation to the cache again, at many times the cost.
+- Let Claude see in a side question which tool calls are still running, as on OMP's built-in providers.
 
 ## [1.2.0] - 2026-12-23
 

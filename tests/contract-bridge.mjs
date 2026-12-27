@@ -1834,7 +1834,8 @@ console.log("ok   shared mirrors contain only real results as OMP journals an un
 		return { qc, seen };
 	};
 	const result = { toolCallId: "tool-1", content: [{ type: "text", text: "file body" }] };
-	const steer = [{ type: "text", text: "also check the tests" }];
+	const text = (text) => [{ type: "text", text }];
+	const steer = [{ fromUser: true, blocks: text("also check the tests") }];
 
 	const { qc, seen } = holding(150);
 	const before = Date.now();
@@ -1845,9 +1846,25 @@ console.log("ok   shared mirrors contain only real results as OMP journals an un
 
 	const deferred = holding(0);
 	deferred.qc.promptStream = null;
-	const withImage = [...steer, { type: "image", source: { type: "base64", media_type: "image/png", data: btoa("picture") } }];
-	await __test.deliverToolResults(deferred.qc, [result], withImage);
+	const withImage = [...text("also check the tests"), { type: "image", source: { type: "base64", media_type: "image/png", data: btoa("picture") } }];
+	await __test.deliverToolResults(deferred.qc, [result], [{ fromUser: true, blocks: withImage }]);
 	assert.deepEqual(deferred.qc.deferredUserMessages, [withImage]);
+
+	// Whatever a closed input no longer takes is replayed as one prompt, and nothing waits for Claude Code to read it.
+	const authors = [...steer, { fromUser: false, blocks: text("Alpha is done") }, { fromUser: true, blocks: withImage }];
+	for (const accepted of [0, 1, 2]) {
+		const failing = holding(0);
+		const written = [];
+		failing.qc.promptStream = { push: async (message) => {
+			if (written.length === accepted) throw new Error("prompt stream closed");
+			written.push(message);
+		} };
+		await __test.deliverToolResults(failing.qc, [result], authors);
+		assert.deepEqual(written.map(({ message }) => message.content), authors.slice(0, accepted).map(({ blocks }) => blocks));
+		assert.deepEqual(failing.qc.deferredUserMessages, [authors.slice(accepted).flatMap(({ blocks }) => blocks)]);
+		assert.deepEqual([...failing.qc.pendingSteerUuids, ...failing.qc.unreadAgentUuids], written.map(({ uuid }) => uuid));
+		assert.equal(failing.seen.length, 1, "the tool result is released all the same");
+	}
 
 	for (const [label, endQuery] of [["aborted", (c) => { c.aborted = true; }], ["replaced", (c) => { c.activeQuery = {}; }]]) {
 		const ended = holding(80);
@@ -1857,7 +1874,7 @@ console.log("ok   shared mirrors contain only real results as OMP journals an un
 		assert.deepEqual(ended.seen, [], `a query ${label} during the hold receives neither steer nor result`);
 	}
 }
-console.log("ok   tool results wait for a large cache write to be readable; an ended query receives nothing");
+console.log("ok   tool results wait for a large cache write to be readable; an ended query receives nothing, a closed input loses nothing");
 
 // A /btw side conversation resumes its own mirror on follow-ups, keeping what Claude
 // Code wrote there, until the main conversation it carries changes. One-off side
@@ -3326,6 +3343,90 @@ console.log("ok   cut-off response followed by second message_start clears stale
 	assert.equal(abortedRes.stopReason, "aborted");
 }
 console.log("ok   interleaved steers, mid-turn tool updates, and persistent Turn-2 abort signals work end-to-end");
+{
+	const said = (role, attribution, content, extra) => ({ role, attribution, content, timestamp: 4, ...extra });
+	const typed = said("user", "user", "also check c.txt");
+	const report = said("developer", "agent", [{ type: "text", text: "Alpha is done" }]);
+	const stream = (event, extra) => ({ type: "stream_event", event, ...extra });
+	const reply = (text, extra) => [
+		stream({ type: "message_start", message: { id: `msg_${text}`, usage: { input_tokens: 2, output_tokens: 1 } } }, extra),
+		stream({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+		stream({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } }),
+		stream({ type: "content_block_stop", index: 0 }),
+		stream({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } }),
+		stream({ type: "message_stop" }),
+	];
+	/** One tool round whose result OMP returns together with `arrived`. `rest` is what Claude Code does after it. */
+	const round = async (sessionId, arrived, rest) => {
+		const written = [];
+		const open = [];
+		messages = async function* (closed, input) {
+			let ended = false;
+			yield toolRequest("toolu_mid");
+			void (async () => { for await (const message of input) written.push(message); ended = true; })();
+			await withToolClient(queries.at(-1).options.mcpServers["custom-tools"], (client) => client.callTool({ name: "read", arguments: {} }));
+			for (const message of rest(written)) {
+				yield message;
+				if (message.type !== "result") continue;
+				await new Promise(setImmediate);
+				open.push(!ended);
+			}
+		};
+		const opt = { sessionId, cwd: agentDir };
+		const call = await registered.streamSimple(model, context, opt).result();
+		const answer = await registered.streamSimple(model, { ...context, messages: [...context.messages, call, ...arrived] }, opt).result();
+		assert.equal(answer.stopReason, "stop", answer.errorMessage);
+		return { written, open, text: answer.content.map((block) => block.text) };
+	};
+	const echoes = (written) => written.filter((message) => !message.isSynthetic).map(({ uuid }) => ({ type: "user", isReplay: true, uuid }));
+
+	// Only the user's own text goes in as theirs, in OMP's order, and a keyword's notice stays with the text it belongs to.
+	const chart = { type: "image", mimeType: "image/png", data: btoa("chart") };
+	const image = { type: "image", source: { type: "base64", media_type: "image/png", data: chart.data } };
+	const { written, open } = await round("mid-turn-authors", [
+		typed,
+		toolResult("toolu_mid", "A"),
+		report,
+		said("user", "agent", [{ type: "text", text: "Images attached to async-result." }, chart]),
+		said("user", "agent", "Question from Beta"),
+		said("developer", undefined, "/reminder about @c.txt"),
+		said("developer", "user", "<system-notice>User message: orchestration request.</system-notice>"),
+		said("user", "user", [{ type: "text", text: "orchestrate this chart" }, chart]),
+		said("user", "agent", "Message from your parent", { parentIrc: { from: "Main", body: "Message from your parent" } }),
+	], (written) => [...echoes(written), ...reply("done"), success("done")]);
+	const text = (text) => ({ type: "text", text });
+	const regular = (...content) => ({ type: "user", message: { role: "user", content }, parent_tool_use_id: null, priority: "next" });
+	assert.deepEqual(written.map(({ uuid, ...message }) => message), [
+		regular(text("also check c.txt")),
+		{ ...regular(text("Alpha is done"), text("Images attached to async-result."), image, text("Question from Beta"), text("/reminder about @c.txt")),
+			isSynthetic: true, client_composed: true },
+		regular(text("<system-notice>User message: orchestration request.</system-notice>"), text("orchestrate this chart"), image, text("Message from your parent")),
+	]);
+	assert.deepEqual(open, [false], "the input closes with the turn that read everything");
+
+	// Claude Code needn't echo what the user didn't write. A reply after the tool results has read it, streamed or not.
+	for (const [label, batch] of [["streamed", reply("done")], ["whole", [assistant("done")]]]) {
+		const { open } = await round(`mid-turn-${label}`, [toolResult("toolu_mid", "A"), report], () => [...batch, success("done")]);
+		assert.deepEqual(open, [false], `a ${label} reply settles a subagent's message`);
+	}
+
+	// A user's hook can end the turn right after the tools ran. What arrived with the results then starts turns
+	// of its own, so the input stays open until the last of them has been read.
+	const hookStopped = { ...success(""), stop_reason: "tool_use", terminal_reason: "hook_stopped" };
+	const turns = (written) => [hookStopped, ...written.flatMap(({ uuid, isSynthetic }, i) => [
+		...(isSynthetic ? [] : [{ type: "user", isReplay: true, uuid }]),
+		...reply(`turn ${i}`, { user_message_uuids: [uuid] }),
+		{ ...success(`turn ${i}`), user_message_uuids: [uuid] },
+	])];
+	const stopped = await round("mid-turn-stopped", [toolResult("toolu_mid", "A"), report, typed, report], turns);
+	assert.deepEqual(stopped.open, [true, true, true, false]);
+	assert.deepEqual(stopped.text, ["turn 0", "turn 1", "turn 2"]);
+	// Another hook can refuse the waiting message: its turn has a result and no reply.
+	const refused = await round("mid-turn-refused", [toolResult("toolu_mid", "A"), report],
+		([{ uuid }]) => [hookStopped, { ...success("blocked by a hook"), stop_reason: null, user_message_uuids: [uuid] }]);
+	assert.deepEqual(refused.open, [true, false]);
+}
+console.log("ok   mid-turn messages keep their author and order, and the input stays open until Claude has read them");
 {
 	// A1-02: aborting during async onPayload on tool-result delivery returns aborted, not error.
 	const opt = { sessionId: "abort-during-onpayload", cwd: agentDir };

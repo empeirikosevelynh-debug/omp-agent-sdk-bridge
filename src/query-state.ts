@@ -67,6 +67,8 @@ export class QueryContext {
 	promptStream: PromptStream | null = null;
 	/** Steers written to Claude Code but not yet echoed back as consumed. */
 	pendingSteerUuids = new Set<string>();
+	/** Mid-turn messages the user didn't write, until a reply shows that Claude has read them. */
+	unreadAgentUuids = new Set<string>();
 	/** Set by the abort handler; a tool-result hold that wakes after it delivers nothing. */
 	aborted = false;
 	/** When this query's latest large cache write is readable (cache-settle.ts); 0 for none. */

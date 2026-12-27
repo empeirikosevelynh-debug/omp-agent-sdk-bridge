@@ -128,9 +128,9 @@ const PLAN_REFUSAL = /third-party apps now draw/i;
 /** Rewrites a Claude Code error into something actionable, or returns it unchanged. */
 export function explainClaudeError(message: string): string {
 	if (EXTRA_USAGE_ERROR.test(message)) {
-		// Waiting helps only if the text names a reset. Without one the request takes credits,
-		// and "top up" tells OMP's classifier so: it reports the error instead of waiting.
-		if (!/\bresets?\b/i.test(message)) {
+		// Waiting helps only if the text names a reset, and never with a refusal. Otherwise the request takes
+		// credits, and "top up" tells OMP's classifier so: it reports the error instead of waiting.
+		if (PLAN_REFUSAL.test(message) || !/\bresets?\b/i.test(message)) {
 			// Claude Code can suggest a new session in the same message, which is no way around it either.
 			return `${message}\n\nAnthropic does not serve this request from the Claude plan, and sending it again, here or ` +
 				`in a new session, will not change that. The bridge does not try to avoid that classification. The work ` +

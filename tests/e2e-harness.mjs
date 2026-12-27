@@ -41,9 +41,9 @@ export const toolCalls = (request) => {
 	});
 };
 /** Everything a request asks Claude, apart from how long the reply may be. */
-export const asked = ({ max_tokens, metadata, userAgent, at, ...request }) => JSON.stringify(request);
-/** OMP keeps a prompt cache alive by sending the last request again, for one token of reply. */
-export const isRefresh = (request) => request.max_tokens === 1;
+export const asked = ({ max_tokens, metadata, userAgent, at, repeated, ...request }) => JSON.stringify(request);
+/** OMP keeps a prompt cache alive by having the last request sent again, if possible for one token of reply. */
+export const isRefresh = (request) => request.max_tokens === 1 || Boolean(request.repeated);
 export const toolNamed = (request, name) => (request.tools ?? []).find((tool) => tool.name === `mcp__custom-tools__${name}`);
 
 /** "Main", a subagent's name, or undefined for side requests such as titles. */
@@ -160,14 +160,15 @@ async function mockApi(decide, promptTokens) {
 		if (req.method !== "POST" || !req.url.startsWith("/v1/messages")) return json(req.method === "HEAD" ? 200 : 404, { type: "error", error: { type: "not_found_error", message: "mock" } });
 		if (req.url.includes("count_tokens")) return json(200, { input_tokens: 1000 });
 		const request = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-		const id = requests.push({ ...request, userAgent: req.headers["user-agent"] ?? "", at: Date.now() });
+		const known = cached.has(asked(request));
+		cached.add(asked(request));
+		Object.assign(request, { userAgent: req.headers["user-agent"] ?? "", at: Date.now(), repeated: known && promptTokens > 0 });
+		const id = requests.push(request);
 		const { delay = 0, blocks, error, cut } = decide(request);
 		if (error) return json(400, { type: "error", error });
 		if (delay) await new Promise((resolve) => { setTimeout(resolve, delay); });
 		const content = blocks.map((block, i) => block.type === "tool_use" ? { ...block, id: `toolu_mock_${id}_${i}` } : block);
 		const stop = isRefresh(request) ? "max_tokens" : blocks.some((block) => block.type === "tool_use") ? "tool_use" : "end_turn";
-		const known = cached.has(asked(request));
-		cached.add(asked(request));
 		const usage = { input_tokens: 100, cache_creation_input_tokens: known ? 0 : promptTokens, cache_read_input_tokens: known ? promptTokens : 0, output_tokens: 1 };
 		const message = { id: `msg_mock_${id}`, type: "message", role: "assistant", model: request.model, content: [], stop_reason: null, stop_sequence: null, usage };
 		if (!request.stream) return json(200, { ...message, content, stop_reason: stop });
@@ -216,12 +217,13 @@ after(async () => {
  * `prompt` is typed at the start. With `typed`, OMP stays open like its terminal UI, and each
  * entry ({ on, text }) is typed during the turn, once `on` happened: a tool name (that tool
  * started) or "<subagent> done".
- * `config` is OMP's config.yml, `env` is added to the child's otherwise bare environment.
+ * `config` is OMP's config.yml, `files` are other files in the home by their path, and `env` is added to the
+ * child's otherwise bare environment.
  * With `refreshAfter`, OMP refreshes a prompt cache after that many milliseconds, and the API reports
  * prompts that are large enough for it: read from the cache if it saw the same request before, written if not.
  * Once an agent's refresh arrives, the project has the file "refreshed-<agent>", so a command can wait for it.
  */
-export async function runOmp(t, { prompt, plan, typed, config = "", env = {}, refreshAfter, timeout = 60_000 }) {
+export async function runOmp(t, { prompt, plan, typed, config = "", files = {}, env = {}, refreshAfter, timeout = 60_000 }) {
 	const home = mkdtempSync(join(homes, "home-"));
 	const project = join(home, "project");
 	const answer = orchestrator(plan);
@@ -231,8 +233,11 @@ export async function runOmp(t, { prompt, plan, typed, config = "", env = {}, re
 	}, refreshAfter ? 50_000 : 0);
 	t.after(() => api.close());
 	const temp = join(home, "tmp");
-	for (const dir of [project, temp, join(home, ".omp", "agent")]) mkdirSync(dir, { recursive: true });
-	writeFileSync(join(home, ".omp", "agent", "config.yml"), config);
+	for (const dir of [project, temp]) mkdirSync(dir, { recursive: true });
+	for (const [path, text] of Object.entries({ ".omp/agent/config.yml": config, ...files })) {
+		mkdirSync(dirname(join(home, path)), { recursive: true });
+		writeFileSync(join(home, path), text);
+	}
 	writeFileSync(join(project, "AGENTS.md"), "PROJECT-RULE: keep files short.\n");
 	const childEnv = {
 		...Object.fromEntries(["PATH", "Path", "SystemRoot", "ComSpec", "PATHEXT"].flatMap((name) => process.env[name] ? [[name, process.env[name]]] : [])),

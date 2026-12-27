@@ -8,8 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 - README section on OMP's `orchestrate` keyword: how to use it, how to keep its subagents on the bridge, and what a run costs you.
+- OMP keeps the prompt cache alive while a tool call or a reply takes longer than the cache lasts, for the main conversation and for every subagent, as it does on its built-in Anthropic provider. The bridge refreshed only the main conversation, and only between turns, so everyone else who waited for more than five minutes wrote their whole conversation to the cache again.
 
 ### Changed
+- A cache refresh sends exactly the last request again and asks for one token of reply. OMP now adds refreshes to the session's cost. If Anthropic refuses one, the bridge tells you, and the session sends no more.
 - Claude Code no longer adds notes of its own to OMP conversations: task list nudges, changed files, and a reminder to keep you updated that contradicts OMP's `orchestrate` instructions. Set `CLAUDE_CODE_DISABLE_ATTACHMENTS=0` to keep them. They stay in AskClaude and with `provider.strictMcpConfig: false`.
 - The README's terms section quotes Anthropic's pages exactly, adds the one on third-party tools, and marks the project's own cautions as such.
 

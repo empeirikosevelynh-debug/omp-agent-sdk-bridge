@@ -42,7 +42,7 @@ import { subscriptionWarmingAction } from "./cache-warming.js";
 import { cacheReadableAt } from "./cache-settle.js";
 import { buildUsageReport, recordUsageObservation } from "./usage-report.js";
 import { buildActionSummary, type ToolCallState } from "./askclaude-ui.js";
-import { explainRateLimitFailure, isExtraUsage, isPlanLimitMessage, needsUser, newRateLimitTracker, nextRateLimitStop, rateLimitNotice } from "./rate-limit.js";
+import { explainRateLimitFailure, isExtraUsage, isExtraUsageError, isPlanLimitMessage, needsUser, newRateLimitTracker, nextRateLimitStop, rateLimitNotice } from "./rate-limit.js";
 import { MIN_LOST_TOKENS, QueryMeter, detectMiss, formatReport, formatTokens, promptTokens, summarizeLedger, tokensFromReport, type Fingerprint, type LedgerEntry, type PrevCall, type SyncPath } from "./usage-ledger.js";
 import { appendLedger, readLedger, readUsageState, updateUsageState } from "./usage-storage.js";
 
@@ -151,7 +151,7 @@ function runtimeForModel(model: { id: string }, { models, longContext }: Provide
 	return resolveRuntime(model.id, longContext, catalogWindow);
 }
 
-function childEnv(runtime: ClaudeCodeRuntimeModel | undefined, opts: Pick<ChildEnvOptions, "maxOutputTokens" | "conversation"> = {}): NodeJS.ProcessEnv {
+function childEnv(runtime: ClaudeCodeRuntimeModel | undefined, opts: Pick<ChildEnvOptions, "maxOutputTokens" | "maxRetries" | "conversation"> = {}): NodeJS.ProcessEnv {
 	const { settings } = bridgeSession().provider;
 	return ccChildEnv({
 		...opts, billing: settings.billing, clientApp: CLIENT_APP, promptCacheTtl: settings.promptCacheTtl,
@@ -221,7 +221,7 @@ function startQuery(args: Parameters<typeof query>[0], billing = bridgeSession()
 //   includeGitInstructions: false keeps a git-status snapshot out of the cached
 //     system block, so commits and staging don't bust the prompt cache.
 const CLAUDE_MD_EXCLUDES = ["**/CLAUDE.md", "**/AGENTS.md", "**/.claude/rules/**"];
-function claudeSettings(opts: { gitInstructions?: boolean; outputStyle?: string; maxTokens?: number } = {}) {
+function claudeSettings(opts: { gitInstructions?: boolean; outputStyle?: string; maxTokens?: number; maxRetries?: number } = {}) {
 	const { settings: providerSettings } = bridgeSession().provider;
 	return {
 		claudeMdExcludes: CLAUDE_MD_EXCLUDES,
@@ -229,6 +229,7 @@ function claudeSettings(opts: { gitInstructions?: boolean; outputStyle?: string;
 		env: {
 			CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS: "0",
 			...(opts.maxTokens === undefined ? {} : { CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(opts.maxTokens) }),
+			...(opts.maxRetries === undefined ? {} : { CLAUDE_CODE_MAX_RETRIES: String(opts.maxRetries) }),
 		},
 		autoMemoryEnabled: providerSettings.autoMemoryEnabled ?? false,
 		...(providerSettings.claudeHooks ? {} : { disableAllHooks: true }),
@@ -321,7 +322,7 @@ interface SessionState {
 
 type SdkOptions = NonNullable<Parameters<typeof query>[0]["options"]>;
 
-/** What an unsaved fork needs to send a saved conversation's newest request again (`forkOptions`). */
+/** What it takes to send a saved conversation's newest request again (`refreshOptions`). */
 interface WarmRecipe {
 	sessionKey: string;
 	model: string;
@@ -330,6 +331,8 @@ interface WarmRecipe {
 	mcpTools: Tool[];
 	personality?: string;
 	options: SdkOptions;
+	/** Claude Code adds notes of its own to the conversation, because the user left them on. */
+	notes: boolean;
 	onSubscription: boolean;
 	cancel?: () => void;
 }
@@ -695,11 +698,11 @@ function discardWarmRecipe(owner: BridgeSession): void {
 }
 
 /**
- * Options for an unsaved copy of the conversation, up to and including its newest request. The copy keeps
- * the tool catalog, system prompt and thinking settings, so its requests read the conversation's prompt
- * cache, but its tools are denied. It never writes to the conversation's own transcript.
+ * Options for sending the conversation's newest request again, from an unsaved copy of the conversation that
+ * ends with it. The copy keeps the tool catalog, system prompt and thinking settings, so the request reads the
+ * conversation's prompt cache, but its tools are denied. It never writes to the conversation's own transcript.
  */
-function forkOptions({ query: { mirrorSessionId, modelPlan }, mcpTools, personality, options }: WarmRecipe, model: Model<any>, maxTokens = modelPlan!.maxTokens): SdkOptions {
+function refreshOptions({ query: { mirrorSessionId, modelPlan }, mcpTools, personality, options }: WarmRecipe, model: Model<any>, oneToken: boolean): SdkOptions {
 	const resumeSessionAt = lastRequestEnd(mirrorSessionId!, options.cwd!);
 	if (!resumeSessionAt) throw new Error("claude-bridge: the saved conversation holds no request yet.");
 	// A different session can have pruned this content-addressed style.
@@ -707,11 +710,19 @@ function forkOptions({ query: { mirrorSessionId, modelPlan }, mcpTools, personal
 	if (personality) ensurePersonaStyle(personality, PERSONA_PLUGIN_DIR);
 	const toolContext = new QueryContext();
 	toolContext.toolsDisabled = true;
+	const maxTokens = oneToken ? 1 : modelPlan!.maxTokens;
+	// As with OMP's own refreshes, a failed one isn't sent again.
+	const maxRetries = 0;
 	return {
 		...options,
 		...thinkingOptions(modelPlan!.thinking),
-		settings: { ...options.settings as ReturnType<typeof claudeSettings>, env: claudeSettings({ maxTokens }).env },
-		env: childEnv(runtimeForModel(model, bridgeSession().provider), { maxOutputTokens: maxTokens, conversation: true }),
+		settings: {
+			...options.settings as ReturnType<typeof claudeSettings>,
+			env: claudeSettings({ maxTokens, maxRetries }).env,
+			// The user's own hooks ran when the request was new, and what they added to it is in the transcript.
+			disableAllHooks: true,
+		},
+		env: childEnv(runtimeForModel(model, bridgeSession().provider), { maxOutputTokens: maxTokens, maxRetries, conversation: true }),
 		mcpServers: buildMcpServers(mcpTools, toolContext),
 		hooks: denyToolHooks,
 		resume: mirrorSessionId,
@@ -719,6 +730,8 @@ function forkOptions({ query: { mirrorSessionId, modelPlan }, mcpTools, personal
 		forkSession: true,
 		persistSession: false,
 		maxTurns: 1,
+		// Claude Code asks for the rest of a reply that reached its limit. A spent budget ends the query first.
+		...(oneToken ? { maxBudgetUsd: 0.000001 } : {}),
 	};
 }
 
@@ -735,11 +748,12 @@ async function runCacheWarm(
 	const journalId = journal?.getSessionId();
 	const leafId = journal?.getLeafId();
 	const output = newAssistantOutput(model, "", "stop");
-	// One token of the reply is enough. A thinking budget follows from that limit though, and with another
-	// budget the request would miss the cache. Such a reply is cut off at its first block instead. Users can
-	// give the 4.6 models a budget: CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING.
+	// One token of the reply is enough. Two things would change the request though, so that it misses the cache:
+	// a thinking budget, which follows from the limit, and Claude Code's notes, which name the spending limit.
+	// Such a reply is cut off at its first block instead. Users can give the 4.6 models a thinking budget:
+	// CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING.
 	const { thinking, cliModel } = recipe.query.modelPlan!;
-	const oneToken = thinking.disabled || (thinking.display !== undefined && !/-4-6\b/.test(cliModel));
+	const oneToken = !recipe.notes && (thinking.disabled || (thinking.display !== undefined && !/-4-6\b/.test(cliModel)));
 	let sdkQuery: Query | undefined;
 	let startedAt: number | undefined;
 	let limit: SDKRateLimitInfo | undefined;
@@ -763,12 +777,7 @@ async function runCacheWarm(
 			// An empty message adds nothing to the conversation, so Claude Code sends its newest request again
 			// as it was. Any text would move the cache mark and write what follows the last one anew.
 			prompt: (async function* () { yield userMessage([]); })(),
-			options: {
-				...forkOptions(recipe, model, oneToken ? 1 : undefined),
-				// Claude Code asks for the rest of a reply that reached its limit. A spent budget ends the query first.
-				...(oneToken ? { maxBudgetUsd: 0.000001 } : {}),
-				...makeCliDebugOptions("cache-warm"),
-			},
+			options: { ...refreshOptions(recipe, model, oneToken), ...makeCliDebugOptions("cache-warm") },
 		}, recipe.onSubscription && (providerSettings.billing ?? "inherit") === "inherit"
 			? "subscription" : providerSettings.billing);
 		sdkQuery = started.sdkQuery;
@@ -803,10 +812,17 @@ async function runCacheWarm(
 				}
 			} else if (message.type === "system" && message.subtype === "thinking_tokens") {
 				done = !oneToken;
-			} else if (message.type === "result" || (message.type === "assistant" && startedAt === undefined)) {
+			} else if (message.type === "result" || (message.type === "assistant" && startedAt === undefined && !message.error)) {
 				close();
-				throw new Error(message.type === "result" && isErrorResult(message)
-					? resultErrorText(message) : "Claude Code did not stream a cache refresh");
+				if (message.type !== "result" || !isErrorResult(message)) throw new Error("Claude Code did not stream a cache refresh");
+				const reason = resultErrorText(message);
+				const rejected = message.subtype === "success" && message.api_error_status === 400;
+				if (rejected || (isExtraUsageError(reason) && !providerSettings.allowExtraUsage)) {
+					// What Anthropic refuses once, it would refuse again. OMP gives up on its own refreshes then, too.
+					owner.warmBlocked = true;
+					owner.ctx?.ui?.notify(`Claude bridge: Anthropic refused to refresh the prompt cache, so this session won't ask again. ${reason.split("\n")[0]}`, "warning");
+				}
+				throw new Error(reason);
 			}
 			if (done) {
 				// Close before leaving the iterator; don't await another frame,
@@ -2804,7 +2820,8 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		const { env: _env, resume: _resume, sessionId: _id, mcpServers: _mcp, stderr: _stderr,
 			debug: _debug, debugFile: _file, extraArgs: _args, ...base } = queryOptions;
 		const recipe: WarmRecipe = owner.warmRecipe = { sessionKey, model: model.id, query: queryCtx, mcpTools: noTools ? [] : mcpTools,
-			personality: personaStyle ? promptParts.personality : undefined, options: base, onSubscription: providerSettings.billing === "subscription" };
+			personality: personaStyle ? promptParts.personality : undefined, options: base,
+			notes: env.CLAUDE_CODE_DISABLE_ATTACHMENTS !== "1", onSubscription: providerSettings.billing === "subscription" };
 		if (providerSettings.cacheWarming !== "omp" && (providerSettings.billing ?? "inherit") === "inherit") {
 			void started.accountInfo().then(info => {
 				if (!info) return;
@@ -3355,10 +3372,11 @@ export default async function (pi: ExtensionAPI) {
 	const providerSettings: ProviderSettings = config.provider ?? {};
 	const longContext = longContextFor(providerSettings);
 	const models = buildModels(await liveAnthropicCatalog(), providerSettings.excludeModels);
-	// Display the actual cache lifetime Claude Code is told to use on either tier.
+	// The cache lifetime that Claude Code is told to use, whatever tier OMP asks for. When Claude Code
+	// chooses by itself, OMP sees in the usage which of the two it was.
 	const cacheSeconds = promptCacheSeconds(providerSettings.promptCacheTtl);
-	const registeredModels = buildVariantModels(models, longContext)
-		.map((m) => cacheSeconds ? { ...m, promptCache: { short: cacheSeconds, long: cacheSeconds } } : m);
+	const promptCache = { short: cacheSeconds ?? 300, long: cacheSeconds ?? 3600 };
+	const registeredModels = buildVariantModels(models, longContext).map((m) => ({ ...m, promptCache }));
 
 	const owner = new BridgeSession({ settings: providerSettings, longContext, models });
 	// Throws until the host has connected its extension actions, which a program that embeds OMP may never do.

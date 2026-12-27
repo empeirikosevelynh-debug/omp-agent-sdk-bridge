@@ -2213,7 +2213,10 @@ async function saveTranscript({ options: { cwd, resume, sessionId = resume } }, 
 				assert.equal(child.options.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, limit);
 				assert.equal(child.options.settings.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, limit);
 				assert.equal(child.options.maxBudgetUsd > 0, limit === "1", "Claude Code would ask for the rest of a reply that reached the limit");
-				assert.deepEqual({ ...child.options.env, OCB_WARM_FIXTURE: "turn", CLAUDE_CODE_MAX_OUTPUT_TOKENS: "256" }, turn.options.env, "otherwise the turn's own environment");
+				assert.equal(child.options.settings.env.CLAUDE_CODE_MAX_RETRIES, "0");
+				const { CLAUDE_CODE_MAX_RETRIES: retries, ...env } = child.options.env;
+				assert.equal(retries, "0", "OMP sends a refresh once, too");
+				assert.deepEqual({ ...env, OCB_WARM_FIXTURE: "turn", CLAUDE_CODE_MAX_OUTPUT_TOKENS: "256" }, turn.options.env, "otherwise the turn's own environment");
 				assert.deepEqual({ ...child.options.settings, env: turn.options.settings.env }, turn.options.settings);
 				for (const key of ["systemPrompt", "effort", "thinking", "tools", "allowedTools"]) {
 					assert.deepEqual(child.options[key], turn.options[key], key);
@@ -2243,6 +2246,65 @@ async function saveTranscript({ options: { cwd, resume, sessionId = resume } }, 
 	}
 }
 console.log("ok   a refresh repeats the last request for one token of reply, records usage, and stops on pre-cut-off Extra Usage");
+{
+	const configPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
+	const originalConfig = readFileSync(configPath, "utf8");
+	const refusal = "Third-party apps now draw from your extra usage, not your plan limits.";
+	try {
+		for (const [status, text, after, provider = {}] of [
+			[529, "Overloaded", "sent"],
+			[429, "You've hit your session limit · resets 4am", "sent"],
+			[400, refusal, "refused"],
+			[400, "max_tokens: Extra inputs are not permitted", "refused"],
+			[null, refusal, "refused"],
+			[null, refusal, "sent", { allowExtraUsage: true, strictMcpConfig: false }],
+		]) {
+			writeFileSync(configPath, JSON.stringify({ ...JSON.parse(originalConfig), provider: { claudeHooks: true, ...provider } }));
+			const binding = await bind();
+			const own = providerFor(binding);
+			const { runner, options } = await hostBinding(binding, SessionManager.create(agentDir, join(agentDir, "journal-warm-refused")));
+			const notices = [];
+			await startBinding(binding, Object.create(runner.createContext(), { ui: { value: { notify: (notice) => notices.push(notice) } } }));
+			const refresh = (reply) => run(reply, context, { ...options, maxTokens: 1 }, own);
+			const turn = async () => {
+				assert.equal((await run([success("answered")], context, { ...options, reasoning: "low" }, own)).stopReason, "stop");
+				await saveTranscript(queries.at(-1));
+				return queries.at(-1);
+			};
+			assert.equal((await turn()).options.settings.disableAllHooks, undefined);
+			const failure = await refresh([{ ...assistant(`API Error: ${text}`), error: "unknown" },
+				{ ...success(`API Error: ${text}`), is_error: true, api_error_status: status, terminal_reason: "api_error" }]);
+			assert.equal(failure.stopReason, "error");
+			assert.ok(failure.errorMessage.includes(text), failure.errorMessage);
+			const { settings, maxBudgetUsd } = queries.at(-1).options;
+			assert.equal(settings.disableAllHooks, true, "the user's hooks don't run again for a refresh");
+			assert.equal(maxBudgetUsd > 0, provider.strictMcpConfig !== false, "with its notes on, Claude Code would tell Claude about the spending limit");
+			assert.equal(notices.filter((notice) => notice.includes(text)).length, after === "refused" ? 1 : 0, notices.join());
+
+			await turn();
+			const sent = queries.length;
+			assert.equal((await refresh(warmReply)).stopReason, after === "refused" ? "error" : "stop", text);
+			assert.equal(queries.length, after === "refused" ? sent : sent + 1, `${status} ${text}`);
+			await runner.emit({ type: "session_shutdown" });
+		}
+	} finally {
+		writeFileSync(configPath, originalConfig);
+	}
+}
+console.log("ok   a failed refresh is sent once, and a refused one is reported and ends the refreshes of its session");
+{
+	const configPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
+	const originalConfig = readFileSync(configPath, "utf8");
+	try {
+		for (const [promptCacheTtl, lifetimes] of [[undefined, { short: 300, long: 300 }], ["1h", { short: 3600, long: 3600 }], ["default", { short: 300, long: 3600 }]]) {
+			writeFileSync(configPath, JSON.stringify({ ...JSON.parse(originalConfig), provider: { promptCacheTtl } }));
+			for (const { promptCache } of providerFor(await bind()).models) assert.deepEqual(promptCache, lifetimes);
+		}
+	} finally {
+		writeFileSync(configPath, originalConfig);
+	}
+}
+console.log("ok   OMP knows how long Claude Code's cache entries live");
 {
 	const { ensurePersonaStyle } = await import("../src/persona-style.ts");
 	const cwd = process.env.PI_CODING_AGENT_DIR;

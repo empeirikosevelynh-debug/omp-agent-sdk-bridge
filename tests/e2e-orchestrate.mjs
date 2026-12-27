@@ -20,10 +20,10 @@ const completed = (run) => {
 /** Twelve subagents, all busy at once: OMP runs eight on its main thread and hosts the others in worker threads, a few seconds later. */
 const twelve = (busy) => Array.from({ length: 12 }, (_, i) => ({ name: `Worker${String.fromCharCode(65 + i)}`, busy }));
 /**
- * Two tool calls, the second of which runs until the agent's prompt cache was refreshed, for 30 seconds at most, and `more` seconds after
- * that. OMP gives a refresh up if there is no reply yet, and the first one can take long, because Claude Code has to start for it.
+ * Two tool calls, the second of which runs until the agent's prompt cache is refreshed meanwhile, for 30 seconds at most.
+ * OMP gives a refresh up if there is no reply yet, and the first one can take long, because Claude Code has to start for it.
  */
-const untilRefreshed = (agent, more = 0) => [bash("true"), bash(`for i in {1..120}; do [ -e refreshed-${agent} ] && break; sleep 0.25; done; sleep ${more}`)];
+const untilRefreshed = (agent) => [bash("true"), bash(`rm -f refreshed-${agent}; for i in {1..120}; do [ -e refreshed-${agent} ] && break; sleep 0.25; done`)];
 /** An agent's cache refreshes, each with the agent's last request before it and the first one after it. */
 const refreshesOf = (requests) => requests.flatMap((refresh, i) => isRefresh(refresh) ? [{
 	refresh,
@@ -185,6 +185,23 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 		}
 	});
 
+	test("a refresh repeats the last request also with the user's own hooks and with Claude Code's notes switched on", async (t) => {
+		const hook = (event) => [{ hooks: [{ type: "command", command: `echo '${JSON.stringify({ hookSpecificOutput: { hookEventName: event, additionalContext: `HOOK-${event}` } })}'` }] }];
+		const hooks = Object.fromEntries(["SessionStart", "UserPromptSubmit", "PostToolUse"].map((event) => [event, hook(event)]));
+		const run = await runOmp(t, {
+			prompt, plan: { first: untilRefreshed("Main"), tasks: [{ name: "Alpha" }] }, refreshAfter: 2000,
+			files: {
+				".claude/settings.json": JSON.stringify({ hooks }),
+				".omp/agent/claude-bridge.json": JSON.stringify({ provider: { claudeHooks: true, strictMcpConfig: false } }),
+			},
+		});
+		completed(run);
+		const refreshes = refreshesOf(run.main);
+		assert.ok(refreshes.length > 0, "a request is sent again as it was");
+		for (const { refresh, last } of refreshes) assert.equal(asked(refresh), asked(last));
+		for (const event in hooks) assert.ok(conversation(refreshes.at(-1).refresh).includes(`HOOK-${event}`), event);
+	});
+
 	test("a tool's result doesn't wait for a refresh that is still being answered", async (t) => {
 		const run = await runOmp(t, { prompt, plan: { first: untilRefreshed("Main"), refresh: { delay: 20_000 }, tasks: [{ name: "Alpha" }] }, refreshAfter: 2000 });
 		completed(run);
@@ -193,16 +210,12 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 		assert.ok(next.at - refresh.at < 10_000, `the result went out after ${next.at - refresh.at} ms`);
 	});
 
-	test("a refresh that Anthropic won't serve from the plan isn't repeated, and the work goes on", async (t) => {
-		const run = await runOmp(t, { prompt, plan: { first: untilRefreshed("Main", 5), refresh: { error: REFUSED }, tasks: [{ name: "Alpha" }] }, refreshAfter: 2000 });
+	test("a refresh that Anthropic won't serve from the plan is the agent's last one, and the work goes on", async (t) => {
+		const run = await runOmp(t, { prompt, plan: { first: [...untilRefreshed("Main"), bash("sleep 5")], refresh: { error: REFUSED }, tasks: [{ name: "Alpha" }] }, refreshAfter: 2000 });
 		completed(run);
-		const refreshes = refreshesOf(run.main);
-		assert.ok(refreshes.some(({ refresh, next }) => next.at - refresh.at > 4000), "OMP had the time for another one");
-		for (const { refresh, last } of refreshes) {
-			// Claude Code itself sends a request that got HTTP 400 several times, all at once.
-			const since = refresh.at - refreshes.find((other) => other.last === last).refresh.at;
-			assert.ok(since < 1500, `another refresh after ${since} ms`);
-		}
+		// Claude Code itself sends a request that got HTTP 400 several times, all at once.
+		const refreshed = new Set(refreshesOf(run.main).map(({ last }) => last));
+		assert.equal(refreshed.size, 1, "none during the next long command");
 	});
 
 	test("a reply that breaks off after its `task` call goes on from there", async (t) => {

@@ -76,6 +76,33 @@ test("tool input streams as Claude writes it unless the user opted out", () => {
 	assert.equal(ccChildEnv({}, { CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING: "0" }).CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING, "0");
 });
 
+test("OMP's tool descriptions arrive whole unless the user set a limit", () => {
+	assert.equal(ccChildEnv({}, {}).CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH, "100000");
+	assert.equal(ccChildEnv({}, { CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH: "8192" }).CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH, "8192");
+});
+
+test("a long OMP tool call always stays in the turn, also for a user who turned background tasks on", () => {
+	const env = ccChildEnv({}, { CLAUDE_AUTO_BACKGROUND_TASKS: "1", CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS: "60000" });
+	assert.equal(env.CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS, "0");
+	assert.equal(env.CLAUDE_AUTO_BACKGROUND_TASKS, "1", "the user's own setting is left alone");
+});
+
+test("Claude Code adds no notes to OMP's conversations unless the user wants them or runs their own MCP servers", () => {
+	const notesOff = (opts, parent = {}) => ccChildEnv(opts, parent).CLAUDE_CODE_DISABLE_ATTACHMENTS;
+	assert.equal(notesOff({ conversation: true }), "1");
+	assert.equal(notesOff({ conversation: true }, { CLAUDE_CODE_DISABLE_ATTACHMENTS: "0" }), "0");
+	assert.equal(notesOff({ conversation: true, userMcpServers: true }), undefined, "the notes carry those servers' instructions");
+	assert.equal(notesOff({}), undefined, "AskClaude and one-shot calls work as Claude Code does");
+});
+
+test("Claude Code leaves a reply that breaks off to OMP, but only in OMP's conversations", () => {
+	const fallbackOff = (opts, parent = {}) => ccChildEnv(opts, parent).CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK;
+	assert.equal(fallbackOff({ conversation: true }), "1");
+	assert.equal(fallbackOff({ conversation: true, userMcpServers: true }), "1");
+	assert.equal(fallbackOff({ conversation: true }, { CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: "0" }), "0");
+	assert.equal(fallbackOff({}), undefined, "AskClaude and one-shot calls work as Claude Code does");
+});
+
 // Compliance rule (see AGENTS.md): the bridge configures Claude Code only through
 // interfaces Anthropic documents. Every variable it sets must be on this list, each
 // checked against code.claude.com/docs/en/env-vars or the Agent SDK's own docs.
@@ -84,11 +111,13 @@ const DOCUMENTED_CHILD_ENV = new Set([
 	"CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS", "CLAUDE_AGENT_SDK_CLIENT_APP", "CLAUDE_CODE_DISABLE_1M_CONTEXT",
 	"CLAUDE_CODE_MAX_OUTPUT_TOKENS",
 	"CLAUDE_CODE_PROMPT_CACHE_TTL", "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL", "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING",
+	"CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS",
+	"CLAUDE_CODE_DISABLE_ATTACHMENTS", "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK",
 ]);
 
 test("the bridge sets only Claude Code variables that Anthropic documents", () => {
 	for (const billing of ["inherit", "subscription", "apiKey"]) {
-		const env = ccChildEnv({ billing, clientApp: "omp-agent-sdk-bridge/1.0.0", disableOneMContext: true, maxOutputTokens: 256 }, billing === "apiKey" ? { ANTHROPIC_API_KEY: "sk" } : {});
+		const env = ccChildEnv({ billing, clientApp: "omp-agent-sdk-bridge/1.0.0", disableOneMContext: true, maxOutputTokens: 256, conversation: true }, billing === "apiKey" ? { ANTHROPIC_API_KEY: "sk" } : {});
 		const added = Object.keys(env).filter((k) => k !== "ANTHROPIC_API_KEY");
 		assert.deepEqual(added.filter((k) => !DOCUMENTED_CHILD_ENV.has(k)), [], billing);
 	}
@@ -421,6 +450,8 @@ test("Windows child env handles mixed-case parent session vars, guards, and opt-
 		claude_agent_sdk_client_app: "other/1.0",
 		claude_code_prompt_cache_ttl: "1h",
 		claude_code_enable_fine_grained_tool_streaming: "0",
+		claude_code_max_mcp_description_length: "8192",
+		claude_code_mcp_auto_background_ms: "60000",
 	});
 	const keys = Object.keys(env);
 	const byUpper = (name) => keys.filter((k) => k.toUpperCase() === name);
@@ -437,6 +468,10 @@ test("Windows child env handles mixed-case parent session vars, guards, and opt-
 	assert.equal(env.CLAUDE_CODE_PROMPT_CACHE_TTL, "5m");
 	assert.deepEqual(byUpper("CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING"), ["claude_code_enable_fine_grained_tool_streaming"]);
 	assert.equal(env.claude_code_enable_fine_grained_tool_streaming, "0");
+	assert.deepEqual(byUpper("CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH"), ["claude_code_max_mcp_description_length"]);
+	assert.equal(env.claude_code_max_mcp_description_length, "8192");
+	assert.deepEqual(byUpper("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS"), ["CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS"]);
+	assert.equal(env.CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS, "0");
 });
 
 test("formatToolAction handles Agent without description and non-primitive description safely", () => {

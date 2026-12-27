@@ -19,6 +19,8 @@ process.env.CLAUDE_BRIDGE_DEBUG_PATH = debugPath;
 delete process.env.CLAUDE_BRIDGE_CLI_DEBUG;
 delete process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT;
 delete process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS;
+delete process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS;
+delete process.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK;
 let messages = [];
 let accountInfo = {};
 let eagerPrompt = false;
@@ -1575,6 +1577,36 @@ assert.deepEqual(queries.at(-1).options.tools, []);
 assert.equal(queries.at(-1).options.mcpServers, undefined);
 assert.ok(!queries.at(-1).options.systemPrompt.append?.includes("mcp__custom-tools__read"));
 console.log("ok   restricted defaults and explicit full calls cannot enable permission bypass; none has no resolver");
+{
+	const configPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
+	const original = readFileSync(configPath, "utf8");
+	const askClaude = () => {
+		messages = [success("delegated")];
+		return ask.execute("env", { prompt: "test", isolated: true }, undefined, undefined, askContext);
+	};
+	try {
+		writeFileSync(configPath, JSON.stringify({ ...JSON.parse(original), provider: { strictMcpConfig: false } }));
+		const withUserServers = providerFor(await bind());
+		for (const [kind, send, strict, notesOff, fallbackOff] of [
+			["conversation", () => run([success("turn")]), true, "1", "1"],
+			["conversation with the user's MCP servers", () => run([success("turn")], context, {}, withUserServers), false, undefined, "1"],
+			["one-shot call", () => run([success("summary")], summaryContext), true, undefined, undefined],
+			["AskClaude", askClaude, true, undefined, undefined],
+		]) {
+			const before = queries.length;
+			await send();
+			assert.equal(queries.length, before + 1, kind);
+			const { env, settings, strictMcpConfig } = queries.at(-1).options;
+			assert.equal(strictMcpConfig, strict, kind);
+			assert.equal(env.CLAUDE_CODE_DISABLE_ATTACHMENTS, notesOff, kind);
+			assert.equal(env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK, fallbackOff, kind);
+			assert.equal(settings.env.CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS, "0", `${kind}: holds against the user's settings file`);
+		}
+	} finally {
+		writeFileSync(configPath, original);
+	}
+}
+console.log("ok   Claude Code's own notes and resent replies are off in OMP conversations only, and notes stay with the user's MCP servers");
 
 {
 	const bindings = [];
@@ -2000,6 +2032,7 @@ const warmThinking = { type: "stream_event", event: {
 			assert.equal(child.options.sessionId, undefined);
 			assert.equal(child.options.env.OCB_WARM_FIXTURE, "refresh");
 			assert.equal(child.options.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, "256");
+			assert.deepEqual({ ...child.options.env, OCB_WARM_FIXTURE: "turn" }, turn.options.env, "otherwise the turn's own environment");
 			for (const key of ["systemPrompt", "settings", "effort", "thinking", "tools", "allowedTools"]) {
 				assert.deepEqual(child.options[key], turn.options[key], key);
 			}

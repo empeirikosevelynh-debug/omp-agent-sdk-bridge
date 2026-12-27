@@ -22,11 +22,15 @@ export function promptCacheSeconds(ttl: PromptCacheTtl = "5m"): number | undefin
 // - CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS=1: a resumed session ending at a tool
 //   result reads to CC as an interrupted turn, and CC may insert "Continue from where you
 //   left off." ahead of OMP's prompt. OMP supplies every prompt.
+// - CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0: with CLAUDE_AUTO_BACKGROUND_TASKS=1 in the user's
+//   environment, CC moves on from an OMP tool that runs past two minutes, such as a `wait`
+//   for subagents. OMP is still running that tool and can't take Claude's next calls.
 const CC_CHILD_ENV = {
 	ENABLE_CLAUDEAI_MCP_SERVERS: "false",
 	DISABLE_AUTO_COMPACT: "1",
 	CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
 	CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "1",
+	CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS: "0",
 } as const;
 
 // Set by Claude Code on its own children. When OMP itself was started from inside a
@@ -91,6 +95,10 @@ export interface ChildEnvOptions {
 	/** Hold native 1M models to the 200K window selected for this query. */
 	disableOneMContext?: boolean;
 	maxOutputTokens?: number;
+	/** A turn of an OMP conversation, where OMP runs the tools; not a one-shot call or AskClaude. */
+	conversation?: boolean;
+	/** MCP servers from the user's Claude Code configuration are on (strictMcpConfig: false). */
+	userMcpServers?: boolean;
 }
 
 /**
@@ -154,6 +162,11 @@ function setEnvKey(env: NodeJS.ProcessEnv, name: string, value: string): void {
 	env[name] = value;
 }
 
+/** For a default that the user's own value overrides. */
+function setEnvDefault(env: NodeJS.ProcessEnv, name: string, value: string): void {
+	if (getEnvValue(env, name) === undefined) setEnvKey(env, name, value);
+}
+
 export function ccChildEnv(opts: ChildEnvOptions = {}, parent: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
 	const billing = opts.billing ?? "inherit";
 	const env: NodeJS.ProcessEnv = { ...parent };
@@ -187,8 +200,19 @@ export function ccChildEnv(opts: ChildEnvOptions = {}, parent: NodeJS.ProcessEnv
 	// NONESSENTIAL_TRAFFIC also stops Claude Code fetching the feature flag that turns on
 	// fine-grained tool streaming, so tool input (a write's content) would arrive in one
 	// piece after Claude finished generating it. An explicit "0" from the user still opts out.
-	if (getEnvValue(env, "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING") === undefined) {
-		setEnvKey(env, "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING", "1");
+	setEnvDefault(env, "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING", "1");
+	// Claude Code cuts MCP tool descriptions at 4,096 characters. OMP's `task` description is
+	// longer and would lose the end of its list of agents.
+	setEnvDefault(env, "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", "100000");
+	if (opts.conversation) {
+		// Claude Code adds notes of its own between tool calls. After a few replies without text
+		// it asks Claude to keep the user updated, which OMP's orchestrate notice advises
+		// against. The instructions of MCP servers are among these notes, so they stay on for a
+		// user who runs their own.
+		if (!opts.userMcpServers) setEnvDefault(env, "CLAUDE_CODE_DISABLE_ATTACHMENTS", "1");
+		// When a reply breaks off, Claude Code would send the request again without streaming.
+		// The bridge can't tell where the tool calls of such a reply end, so OMP retries instead.
+		setEnvDefault(env, "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "1");
 	}
 	for (const [name, value] of Object.entries(CC_CHILD_ENV)) setEnvKey(env, name, value);
 	return env;

@@ -87,6 +87,7 @@ const wireText = (block) => block.type === "tool_use" ? JSON.stringify(block.inp
  * - task.delay: milliseconds the subagent's first reply takes
  * - task.busy: seconds the subagent spends in its first tool call
  * - task.first: tool calls the subagent makes before it reports, one per reply
+ * - task.lost: so many times, the connection drops when the subagent has thought about its report but not said a word
  * - task.ask: the subagent messages Main before it finishes
  * - task.refused: the API refuses the subagent's requests with REFUSAL
  */
@@ -98,6 +99,8 @@ export function orchestrator(plan) {
 	const busy = new Set();
 	let { cut } = plan;
 	let thoughts = 0;
+	const thinking = (takes = 0) => ({ type: "thinking", thinking: "Considering it.", signature: `signed-${++thoughts}`, takes });
+	const losses = Object.fromEntries(allTasks.map(({ name, lost = 0 }) => [name, lost]));
 	const dispatch = (tasks, beside = []) => ({ blocks: [...beside, call("task", {
 		context: "# Goal\nSHARED-CONTEXT for every subagent",
 		tasks: tasks.map((task) => ({
@@ -145,12 +148,13 @@ export function orchestrator(plan) {
 			return { delay: task.delay, blocks: [call("write", { path: `${task.name.toLowerCase()}.txt`, content: `made by ${task.name}\n` }), ...remark(task)] };
 		}
 		if (task.ask && called("write").length < 2) return { blocks: [call("write", { path: "agent://Main", content: `QUESTION-FROM-${task.name}` })] };
+		if (losses[agent]-- > 0) return { blocks: [thinking()], cut: {} };
 		return { delay: calls.length ? 0 : task.delay, blocks: [say(result(task))] };
 	};
 	return (request) => {
 		if (isRefresh(request)) return { blocks: [say("o")], ...plan.refresh };
 		const answer = reply(request);
-		if (plan.thinks && answer.blocks) answer.blocks.unshift({ type: "thinking", thinking: "Considering it.", signature: `signed-${++thoughts}`, takes: plan.thinks });
+		if (plan.thinks && answer.blocks) answer.blocks.unshift(thinking(plan.thinks));
 		if (!cut || !answer.blocks?.some((block) => wireText(block).includes(cut.before))) return answer;
 		const broken = { ...answer, cut };
 		cut = undefined;
@@ -188,7 +192,7 @@ async function mockApi(decide, promptTokens) {
 		send({ type: "message_start", message });
 		for (const [index, block] of content.entries()) {
 			const text = wireText(block);
-			const end = cut ? text.indexOf(cut.before) : -1;
+			const end = cut?.before ? text.indexOf(cut.before) : -1;
 			const delta = (part) => send({ type: "content_block_delta", index, delta: {
 				tool_use: { type: "input_json_delta", partial_json: part }, thinking: { type: "thinking_delta", thinking: part }, text: { type: "text_delta", text: part },
 			}[block.type] });
@@ -210,6 +214,10 @@ async function mockApi(decide, promptTokens) {
 				send({ type: "content_block_delta", index, delta: { type: "signature_delta", signature: block.signature } });
 			}
 			send({ type: "content_block_stop", index });
+		}
+		if (cut && !cut.before) {
+			await new Promise((resolve) => { setTimeout(resolve, 300); });
+			return req.socket.destroy();
 		}
 		send({ type: "message_delta", delta: { stop_reason: stop, stop_sequence: null }, usage: { output_tokens: 20 } });
 		send({ type: "message_stop" });

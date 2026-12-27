@@ -282,6 +282,12 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 		assert.ok(existsSync(join(run.project, "alpha.txt")));
 	});
 
+	test("a subagent goes on after losing its connection three times in a row, and its result arrives", async (t) => {
+		const run = await runOmp(t, { prompt, plan: { tasks: [{ name: "Alpha", lost: 3 }, { name: "Beta" }] } });
+		completed(run);
+		assert.equal(dispatches(run), 1);
+	});
+
 	test("a text cut short by an overloaded API goes on where it stopped, once it is on the screen", async (t) => {
 		const run = await runOmp(t, { prompt, typed: [], plan: { cut: { before: "-COMPLETE", error: OVERLOADED }, tasks: [{ name: "Alpha" }] } });
 		completed(run);

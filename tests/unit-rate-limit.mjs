@@ -61,6 +61,9 @@ test("a request Anthropic won't serve from the plan is a stop, whatever the plan
 		assert.doesNotMatch(msg, /limit reached|then retry|reset/i);
 		assert.ok(isPlanLimitMessage(msg), "its text is dropped from the failed turn like a limit's");
 	}
+	const suggestion = "If other sessions work and this one keeps failing, start a new session.";
+	assert.match(explainRateLimitFailure(`${refusal} ${suggestion}`), /start a new session\.\n\n.* here or in a new session, will not change that/,
+		"Claude Code's suggestion doesn't have the last word");
 });
 
 test("an Extra Usage error suggests waiting only when it names a reset", () => {

@@ -131,11 +131,12 @@ export function explainClaudeError(message: string): string {
 		// Waiting helps only if the text names a reset. Without one the request takes credits,
 		// and "top up" tells OMP's classifier so: it reports the error instead of waiting.
 		if (!/\bresets?\b/i.test(message)) {
-			return `${message}\n\nAnthropic does not serve this request from the Claude plan, and sending it again will ` +
-				`not change that. The bridge does not try to avoid that classification. The work stops here until the ` +
-				`user decides how to go on: turn on or top up usage credits at claude.ai/settings/usage and set ` +
-				`"provider.allowExtraUsage": true in claude-bridge.json, use an API key ("provider.billing": "apiKey"), ` +
-				`or use Claude Code directly.`;
+			// Claude Code can suggest a new session in the same message, which is no way around it either.
+			return `${message}\n\nAnthropic does not serve this request from the Claude plan, and sending it again, here or ` +
+				`in a new session, will not change that. The bridge does not try to avoid that classification. The work ` +
+				`stops here until the user decides how to go on: turn on or top up usage credits at ` +
+				`claude.ai/settings/usage and set "provider.allowExtraUsage": true in claude-bridge.json, use an API key ` +
+				`("provider.billing": "apiKey"), or use Claude Code directly.`;
 		}
 		return `${message}\n\nAnthropic routed this request to Extra Usage. The bridge does not try to avoid that ` +
 			`classification. Check claude.ai → Settings → Usage, wait for your plan window to reset, or use ` +

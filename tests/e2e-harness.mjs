@@ -9,6 +9,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
+import { after } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -175,6 +176,17 @@ async function mockApi(decide) {
 
 // --- Running OMP ---
 
+/** Every run's throwaway home is in here. It all goes at the end, because OMP's background process outlives OMP. */
+const homes = mkdtempSync(join(tmpdir(), "ocb-e2e-"));
+after(async () => {
+	// Windows doesn't delete a folder that a program still uses.
+	for (let tries = 60; tries; tries--) {
+		try { return rmSync(homes, { recursive: true, force: true }); } catch { /* still in use */ }
+		await new Promise((resolve) => { setTimeout(resolve, 250); });
+	}
+	console.warn(`Left behind, because a program still uses it: ${homes}`);
+});
+
 /**
  * Runs OMP once in a throwaway home and git project, and resolves when it exits.
  * `prompt` is typed at the start. With `typed`, OMP stays open like its terminal UI, and each
@@ -183,9 +195,9 @@ async function mockApi(decide) {
  * `config` is OMP's config.yml, `env` is added to the child's otherwise bare environment.
  */
 export async function runOmp(t, { prompt, plan, typed, config = "", env = {}, timeout = 60_000 }) {
-	const home = mkdtempSync(join(tmpdir(), "ocb-e2e-"));
+	const home = mkdtempSync(join(homes, "home-"));
 	const api = await mockApi(orchestrator(plan));
-	t.after(() => { api.close(); rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 }); });
+	t.after(() => api.close());
 	const project = join(home, "project");
 	const temp = join(home, "tmp");
 	for (const dir of [project, temp, join(home, ".omp", "agent")]) mkdirSync(dir, { recursive: true });
@@ -195,8 +207,9 @@ export async function runOmp(t, { prompt, plan, typed, config = "", env = {}, ti
 		...Object.fromEntries(["PATH", "Path", "SystemRoot", "ComSpec", "PATHEXT"].flatMap((name) => process.env[name] ? [[name, process.env[name]]] : [])),
 		HOME: home, USERPROFILE: home, TMPDIR: temp, TEMP: temp, TMP: temp, TERM: "dumb", NO_COLOR: "1",
 		NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost",
-		// Nothing may keep writing to the throwaway home once OMP has exited.
-		OMP_DAEMON_IDLE_GRACE_MS: "200", BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+		// Nothing may use the throwaway home for long once OMP has exited. Its background process isn't in its
+		// process tree, and by default waits 15 seconds for the session to come back.
+		OMP_DAEMON_IDLE_GRACE_MS: "200", OMP_DAEMON_RESUME_LEASE_GRACE_MS: "200", BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
 		ANTHROPIC_AUTH_TOKEN: "local-mock-only", ANTHROPIC_BASE_URL: api.url, ...env,
 	};
 	const git = (...args) => run("git", ["-c", "user.name=e2e", "-c", "user.email=e2e@example.invalid", ...args], { cwd: project, env: childEnv, timeout: 10_000 });
@@ -218,8 +231,9 @@ function run(command, args, { cwd, env, timeout, drive }) {
 		const windows = process.platform === "win32";
 		const child = spawn(command, args, { cwd, env, detached: !windows, stdio: [drive ? "pipe" : "ignore", "pipe", "pipe"] });
 		const end = () => {
-			if (windows) spawnSync("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore" });
-			else try { process.kill(-child.pid, "SIGKILL"); } catch { /* nothing is left */ }
+			if (!windows) try { process.kill(-child.pid, "SIGKILL"); } catch { /* nothing is left */ }
+			// taskkill finds the others through OMP. Once OMP has exited, its PID can belong to any other program.
+			else if (child.exitCode === null) spawnSync("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore" });
 		};
 		let output = "";
 		const timer = setTimeout(() => { output += `\n[stopped after ${timeout} ms]`; end(); }, timeout);

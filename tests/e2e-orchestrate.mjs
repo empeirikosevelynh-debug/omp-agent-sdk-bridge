@@ -104,7 +104,7 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 
 	test("the conversation itself ends at once when Anthropic won't serve it from the plan", async (t) => {
 		// Without MAIN in its prompt, the stand-in takes the main agent for the refused Alpha.
-		const run = await runOmp(t, { prompt: "orchestrate SUBTASK-Alpha", config: "retry:\n  maxDelayMs: 0\n", plan: { tasks: [{ name: "Alpha", refused: true }] }, timeout: 20_000 });
+		const run = await runOmp(t, { prompt: "orchestrate SUBTASK-Alpha", config: "retry:\n  maxDelayMs: 0\n", plan: { tasks: [{ name: "Alpha", refused: true }] } });
 		assert.equal(run.code, 1, run.output);
 		assert.ok(run.output.includes(REFUSAL));
 		assert.doesNotMatch(run.output, /limit reached|retry/i);
@@ -112,7 +112,7 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 
 	test("a subagent that Anthropic won't serve from the plan fails at once, and nothing suggests a retry", async (t) => {
 		// Without a ceiling OMP sits out a usage limit, however long, and sends the request again.
-		const run = await runOmp(t, { prompt, config: "retry:\n  maxDelayMs: 0\n", plan: { tasks: [{ name: "Alpha", refused: true }, { name: "Beta" }] }, timeout: 20_000 });
+		const run = await runOmp(t, { prompt, config: "retry:\n  maxDelayMs: 0\n", plan: { tasks: [{ name: "Alpha", refused: true }, { name: "Beta" }] } });
 		completed(run);
 		assert.doesNotMatch(partWith(run, REFUSAL).text, /limit reached|then retry/i);
 	});
@@ -126,13 +126,13 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 	});
 
 	test("a reply that breaks off after its `task` call goes on from there", async (t) => {
-		const run = await runOmp(t, { prompt, plan: { remark: "Dispatched, and now I wait.", cut: { before: ", and now" }, tasks: [{ name: "Alpha" }] }, timeout: 25_000 });
+		const run = await runOmp(t, { prompt, plan: { remark: "Dispatched, and now I wait.", cut: { before: ", and now" }, tasks: [{ name: "Alpha" }] } });
 		completed(run);
 		assert.equal(dispatches(run), 1);
 	});
 
 	test("so does a subagent's", async (t) => {
-		const run = await runOmp(t, { prompt, plan: { cut: { before: ", so I am" }, tasks: [{ name: "Alpha", remark: "Written, so I am done." }, { name: "Beta" }] }, timeout: 25_000 });
+		const run = await runOmp(t, { prompt, plan: { cut: { before: ", so I am" }, tasks: [{ name: "Alpha", remark: "Written, so I am done." }, { name: "Beta" }] } });
 		completed(run);
 		assert.ok(existsSync(join(run.project, "alpha.txt")));
 	});
@@ -141,7 +141,6 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 		test(`a command cut short by ${how} never runs as it stands, and Claude is asked again`, async (t) => {
 			const run = await runOmp(t, {
 				prompt, plan: { first: [bash("echo HALF >> ran.txt; echo WHOLE >> ran.txt")], cut: { before: "; echo WHOLE", error }, tasks: [{ name: "Alpha" }] },
-				timeout: 25_000,
 			});
 			completed(run);
 			assert.equal(readFileSync(join(run.project, "ran.txt"), "utf8"), "HALF\nWHOLE\n");

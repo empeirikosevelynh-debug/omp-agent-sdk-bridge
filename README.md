@@ -131,7 +131,7 @@ Type `orchestrate` in a prompt, and OMP tells Claude to split the work, hand the
 The keyword is OMP's own and follows OMP's rules. The bridge passes OMP's instructions on word for word.
 
 - It has to be lowercase and stand on its own in your text. `Orchestrate`, `orchestrate()` and the word inside code do nothing.
-- It works in a new prompt and in a message you send with Enter while Claude is working, but not in one you queue with `/queue`. On OMP 19.8.12, Enter opens a side conversation while Claude is working: use Ctrl+Enter there, or update OMP.
+- It works in a new prompt and in a message you send with Enter while Claude is working, but not in one you queue with `/queue`. On OMP 19.8.12, Enter opens a side conversation while Claude is working: use Ctrl+Q there (or Ctrl+Enter, if your terminal passes it on), or update OMP.
 - OMP adds its instructions to that one message, and a compaction removes them. Type the word again to bring them back.
 - OMP's own limits apply. By default up to 32 subagents run at once (`task.maxConcurrency`), and they can't start more of their own (`task.maxRecursionDepth`).
 - To turn the keyword off, use `/settings` → Interaction → Magic Keywords, or set `magicKeywords.orchestrate` to `false`.

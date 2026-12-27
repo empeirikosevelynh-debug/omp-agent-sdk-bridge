@@ -129,20 +129,20 @@ describe("orchestrate through the bridge", { concurrency: 3 }, () => {
 		completed(await runOmp(t, { prompt, plan: { tasks: twelve(8), second: { after: 8, tasks: [{ name: "Late" }] } }, timeout: 90_000 }));
 	});
 
-	test("a reply that breaks off after its `task` call goes on from there", { todo: "the turn waits forever" }, async (t) => {
+	test("a reply that breaks off after its `task` call goes on from there", async (t) => {
 		const run = await runOmp(t, { prompt, plan: { remark: "Dispatched, and now I wait.", cut: { before: ", and now" }, tasks: [{ name: "Alpha" }] }, timeout: 25_000 });
 		completed(run);
 		assert.equal(dispatches(run), 1);
 	});
 
-	test("so does a subagent's", { todo: "the subagent never finishes" }, async (t) => {
+	test("so does a subagent's", async (t) => {
 		const run = await runOmp(t, { prompt, plan: { cut: { before: ", so I am" }, tasks: [{ name: "Alpha", remark: "Written, so I am done." }, { name: "Beta" }] }, timeout: 25_000 });
 		completed(run);
 		assert.ok(existsSync(join(run.project, "alpha.txt")));
 	});
 
 	for (const [how, error] of [["a lost connection", false], ["an overloaded API", true]]) {
-		test(`a command cut short by ${how} never runs as it stands, and Claude is asked again`, { todo: "OMP runs the half-written command" }, async (t) => {
+		test(`a command cut short by ${how} never runs as it stands, and Claude is asked again`, async (t) => {
 			const run = await runOmp(t, {
 				prompt, plan: { first: [bash("echo HALF >> ran.txt; echo WHOLE >> ran.txt")], cut: { before: "; echo WHOLE", error }, tasks: [{ name: "Alpha" }] },
 				timeout: 25_000,

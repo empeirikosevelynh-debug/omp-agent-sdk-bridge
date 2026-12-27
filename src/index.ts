@@ -1565,11 +1565,38 @@ function noteServedModel(output: AssistantMessage, id: string | undefined): void
 	if (served?.startsWith("claude-") && served !== parseVariantId(output.model).baseId) output.upstreamModel = served;
 }
 
+/**
+ * Drops the reply's blocks that don't pass `keep`. OMP builds its own copy of the reply from the events and
+ * runs every call in it, so a call that only disappears here would still run. A new start event clears that
+ * copy, and the blocks that stay are sent again.
+ */
+function keepBlocks(c: QueryContext, keep: (block: any, index: number) => boolean): void {
+	const partial = c.turnOutput!;
+	const before = c.turnBlocks.length;
+	partial.content = c.turnBlocks.filter(keep);
+	const stream = c.currentPiStream;
+	if (partial.content.length === before || !c.turnStarted || !stream) return;
+	stream.push({ type: "start", partial });
+	for (const [contentIndex, block] of c.turnBlocks.entries()) {
+		const open = block.index !== undefined;
+		if (block.type === "text") {
+			stream.push({ type: "text_start", contentIndex, partial });
+			stream.push({ type: "text_delta", contentIndex, delta: block.text, partial });
+			if (!open) stream.push({ type: "text_end", contentIndex, content: block.text, partial });
+		} else if (block.type === "thinking") {
+			stream.push({ type: "thinking_start", contentIndex, partial });
+			stream.push({ type: "thinking_delta", contentIndex, delta: block.thinking, partial });
+			if (!open) stream.push({ type: "thinking_end", contentIndex, content: block.thinking, partial });
+		} else if (block.type === "toolCall") {
+			stream.push({ type: "toolcall_start", contentIndex, partial });
+			if (!open) stream.push({ type: "toolcall_end", contentIndex, toolCall: block, partial });
+		}
+	}
+}
+
 /** A client retry replaces a refused attempt. A server handoff continues from its text. */
 function discardAttempt(c: QueryContext, keepText: boolean): void {
-	const output = c.turnOutput!;
-	output.content = output.content.filter((block, i) => i < c.responseStart ||
-		(keepText && (block.type === "text" || block.type === "fallback")));
+	keepBlocks(c, (block, i) => i < c.responseStart || (keepText && (block.type === "text" || block.type === "fallback")));
 	for (const id of c.turnToolCallIds) {
 		c.pendingToolCalls.get(id)?.resolve(WITHDRAWN_TOOL_CALL);
 		c.pendingToolCalls.delete(id);
@@ -1585,7 +1612,6 @@ function replaceRefusal(c: QueryContext): void {
 	c.failedResponse = undefined;
 	c.resultError = undefined;
 	c.turnOutput!.stopReason = "stop";
-	c.turnStarted = false; // another start event resets OMP's partial reply
 }
 
 function applyFallback(c: QueryContext, { from, to }: { from: { model: string }; to: { model: string } }): void {
@@ -1598,33 +1624,54 @@ function applyFallback(c: QueryContext, { from, to }: { from: { model: string };
 function retractBlocks(c: QueryContext, uuids: readonly string[]): void {
 	const kept = (block: object) => !uuids.includes(c.blockUuids.get(block)!);
 	c.responseStart = c.turnBlocks.slice(0, c.responseStart).filter(kept).length;
-	c.turnOutput!.content = c.turnBlocks.filter(kept);
+	keepBlocks(c, kept);
 }
 
-function finishToolBatch(c: QueryContext): void {
+/** OMP runs the complete calls of a broken reply only when the error says "stream read error". */
+const BROKEN_REPLY = "Stream read error: the connection was lost before Claude's reply was complete.";
+
+/**
+ * Hands the reply's tool calls to OMP. `broken`: the connection was lost mid-reply. Claude Code then keeps
+ * the calls that were complete, has already started them, and waits for their results before it goes on.
+ * OMP does the same with a broken stream when it is told so: it drops the call that was cut and runs the rest.
+ */
+function finishToolBatch(c: QueryContext, broken = false): void {
 	const output = c.turnOutput!;
+	const unfinished = (block: { type: string; index?: number }) => block.type === "toolCall" && block.index !== undefined;
 	if (c.failedResponse === "refusal") {
 		// Claude Code may still retry on another model within this query.
 		discardAttempt(c, true);
 		return;
 	}
-	if (c.toolsDisabled || output.stopReason === "length" || c.resultError || c.turnBlocks.some((block) =>
-		block.type === "toolCall" && block.index !== undefined)) {
+	if (c.toolsDisabled || output.stopReason === "length" || c.resultError || (!broken && c.turnBlocks.some(unfinished))) {
 		output.content = output.content.filter((block) => block.type !== "toolCall");
 		c.terminalTurn = true;
 		if (c.toolsDisabled) c.resultError = SIDE_TOOL_ERROR;
 		else if (output.stopReason !== "length") c.resultError ??= "Claude Code returned incomplete or invalid tool arguments";
 		return;
 	}
-	output.stopReason = "toolUse";
-	c.toolAssistant = messageFingerprint(output);
 	const stream = c.currentPiStream!;
+	if (broken) {
+		const kept = c.turnBlocks.filter((block) => !unfinished(block));
+		c.turnToolCallIds = c.turnToolCallIds.filter((id) => kept.some((block) => block.type === "toolCall" && (block as { id?: string }).id === id));
+		// Nothing was complete: Claude Code asks again by itself. The stream stays open, and turnBlocks is
+		// left untouched: the next message_start must still see the cut block to know it has to clear it.
+		if (!c.turnToolCallIds.length) return;
+		// The stream ends here, so output now carries only what OMP should run, matching what it tells itself.
+		output.content = kept;
+		c.toolAssistant = messageFingerprint(output);
+		output.stopReason = "error";
+		output.errorMessage = BROKEN_REPLY;
+		stream.push({ type: "error", reason: "error", error: output });
+	} else {
+		output.stopReason = "toolUse";
+		c.toolAssistant = messageFingerprint(output);
+		stream.push({ type: "done", reason: "toolUse", message: output });
+	}
 	c.currentPiStream = null;
-	stream.push({ type: "done", reason: "toolUse", message: output });
 	markStreamComplete(stream);
 	stream.end();
 }
-
 
 // --- Provider: streaming function ---
 //
@@ -1699,8 +1746,8 @@ function processStreamEvent(
 		replaceRefusal(c);
 		noteServedModel(c.turnOutput, event.message?.model);
 		if (c.streamedResponse && !c.streamedStop) {
-			c.turnOutput.content = c.turnOutput.content.filter((block, index) =>
-				index < c.responseStart || (block.type !== "toolCall" && !isProtectedThinking(block)));
+			clearOpenBlockIndices(c);
+			keepBlocks(c, (block, index) => index < c.responseStart || (block.type !== "toolCall" && !isProtectedThinking(block)));
 		}
 		clearOpenBlockIndices(c);
 		c.responseStart = c.turnBlocks.length;
@@ -1819,8 +1866,8 @@ function processStreamEvent(
 		return;
 	}
 
-	if (event?.type === "message_stop" && c.turnSawToolCall && c.streamedStop) {
-		finishToolBatch(c);
+	if (event?.type === "message_stop" && c.turnSawToolCall) {
+		finishToolBatch(c, !c.streamedStop);
 		return;
 	}
 
@@ -1873,9 +1920,8 @@ function processAssistantMessage(message: Extract<SDKMessage, { type: "assistant
 		c.replacementPrefix = responseText(c);
 		c.streamedResponse = false;
 		c.turnSawToolCall = false;
-		output.content = output.content.filter((block, index) =>
-			block.type !== "toolCall" && (index < c.responseStart || !isProtectedThinking(block)));
 		clearOpenBlockIndices(c);
+		keepBlocks(c, (block, index) => block.type !== "toolCall" && (index < c.responseStart || !isProtectedThinking(block)));
 	}
 	c.streamResponseId = assistantMsg.id;
 	c.turnToolCallIds = [];
@@ -1960,6 +2006,7 @@ async function consumeQuery(
 	let completed = false;
 	let exhausted = false;
 	let turnOver = false;
+	let uncategorizedError = false;
 	const memory = queryCtx.memory;
 	// Claude Code needn't echo what the user didn't write, but a reply shows what was read:
 	// within a turn, everything written before the tool results it follows. The first reply
@@ -2005,6 +2052,10 @@ async function consumeQuery(
 			exhausted = true;
 			continue;
 		}
+		if (message.type === "assistant" && !message.parent_tool_use_id) uncategorizedError = message.error === "unknown";
+		// Claude Code gave up on the reply that broke off. This text is about that, not a new reply; the result says it again.
+		if (message.type === "assistant" && !message.parent_tool_use_id && message.error &&
+			queryCtx.streamedResponse && !queryCtx.streamedStop) continue;
 		// Claude Code took in a steer: it no longer blocks closing the input.
 		if (message.type === "user" && "isReplay" in message && message.isReplay && message.uuid) {
 			if (queryCtx.pendingSteerUuids.delete(message.uuid)) completed = false;
@@ -2034,7 +2085,11 @@ async function consumeQuery(
 				(message.subtype === "success" && (message.queued_turn_count ?? 0) > 0);
 			if (isErrorResult(message) || (!moreInput && !memory)) queryCtx.promptStream?.end();
 			if (isErrorResult(message)) {
-				if (queryCtx.failedResponse !== "schema_enforcement_failed") queryCtx.resultError = resultErrorText(message);
+				if (queryCtx.failedResponse !== "schema_enforcement_failed") {
+					// No category and no HTTP status: the reply's stream was empty or damaged. OMP asks again if the error says so.
+					const damaged = uncategorizedError && message.subtype === "success" && message.terminal_reason === "api_error" && message.api_error_status == null;
+					queryCtx.resultError = `${damaged ? "Stream read error: " : ""}${resultErrorText(message)}`;
+				}
 				debug(`consumeQuery: error result (${message.subtype})`);
 				break;
 			}

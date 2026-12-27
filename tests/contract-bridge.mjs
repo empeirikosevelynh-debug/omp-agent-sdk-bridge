@@ -219,8 +219,72 @@ console.log("ok   completed assistant + result fallback emits the answer once");
 	for (const ctx of [context, summaryContext]) {
 		assert.equal((await run([{ ...success("terminal cap"), stop_reason: "max_tokens" }], ctx)).stopReason, "length");
 	}
+	// Claude Code gave up on the cut-off reply above, but names a known, retryable status: its own
+	// words are enough for OMP to recognize and retry it, without the bridge adding anything.
+	const gaveUp = await collect([...cut,
+		{ type: "assistant", message: { content: [{ type: "text", text: "API Error: Overloaded" }] }, error: "unknown" },
+		{ type: "result", subtype: "success", is_error: true, result: "API Error: Overloaded", api_error_status: 529, terminal_reason: "api_error" }]);
+	assert.equal(gaveUp.emitted, "old");
+	assert.equal(gaveUp.result.stopReason, "error");
+	assert.equal(gaveUp.result.errorMessage, "API Error: Overloaded");
+	// An uncategorized error with no HTTP status means the reply's own stream was empty or damaged, so the
+	// bridge says so in OMP's own words for it, since nothing here already says "retry" or names a status.
+	const empty = await collect([
+		{ type: "assistant", message: { content: [{ type: "text", text: "API Error: Stream ended without receiving any events" }] }, error: "unknown" },
+		{ type: "result", subtype: "success", is_error: true, result: "API Error: Stream ended without receiving any events", api_error_status: null, terminal_reason: "api_error" }]);
+	assert.equal(empty.result.stopReason, "error");
+	assert.equal(empty.result.errorMessage, "Stream read error: API Error: Stream ended without receiving any events");
+	const status401 = await collect([
+		{ type: "assistant", message: { content: [{ type: "text", text: "Failed to authenticate. API Error: 401 bad token" }] }, error: "authentication_failed" },
+		{ type: "result", subtype: "success", is_error: true, result: "Failed to authenticate. API Error: 401 bad token", api_error_status: 401, terminal_reason: "api_error" }]);
+	assert.equal(status401.result.errorMessage, "Failed to authenticate. API Error: 401 bad token", "a named failure is never relabeled");
 }
 console.log("ok   SDK block interleaving, replacement replies, and truncation preserve the stream contract");
+
+{
+	const event = (ev) => ({ type: "stream_event", event: ev });
+	const start = (id) => event({ type: "message_start", message: { id } });
+	const stop = event({ type: "message_stop" });
+	const toolBlock = (index, id, whole) => [
+		event({ type: "content_block_start", index, content_block: { type: "tool_use", id, name: "mcp__custom-tools__read", input: {} } }),
+		event({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: whole ? "{}" : '{"path":"/tmp/ha' } }),
+		...(whole ? [event({ type: "content_block_stop", index })] : []),
+	];
+	const options = { sessionId: "broken-reply", cwd: agentDir };
+	let received;
+	messages = async function* () {
+		// No message_delta before message_stop: the connection was lost, Claude didn't stop by itself.
+		yield* [start("msg_broken"), ...toolBlock(0, "whole", true), ...toolBlock(1, "half", false), stop];
+		// Claude Code has started the complete call by now, and goes on once it has the result.
+		received = await withToolClient(queries.at(-1).options.mcpServers["custom-tools"], (client) =>
+			client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(5000) }));
+		yield success("went on");
+	};
+	const cut = await registered.streamSimple(model, context, options).result();
+	assert.equal(cut.stopReason, "error");
+	assert.match(cut.errorMessage, /^Stream read error: the connection was lost/);
+	assert.deepEqual(cut.content.map(({ id }) => id), ["whole"]);
+	// OMP takes that error as a normal tool turn, runs the call and sends its result.
+	const before = queries.length;
+	const turn = { ...cut, stopReason: "toolUse", errorMessage: undefined, stopDetails: { type: "stream_interrupted_after_content", category: null, explanation: cut.errorMessage } };
+	const answer = await registered.streamSimple(model, {
+		...context, messages: [...context.messages, turn, toolResult("whole", "file contents")],
+	}, options).result();
+	assert.equal(answer.content[0]?.text, "went on", answer.errorMessage);
+	assert.equal(received.content[0].text, "file contents");
+	assert.equal(queries.length, before, "the result goes to the query that waits for it");
+
+	// With no complete call, Claude Code asks again by itself. OMP's streamSimple builds a copy of the
+	// reply from the events and runs the calls in that copy, so the cut call has to be gone there too.
+	messages = [start("msg_cut"), ...toolBlock(0, "half", false), stop,
+		start("msg_again"), ...toolBlock(0, "again", true), event({ type: "message_delta", delta: { stop_reason: "tool_use" } }), stop];
+	const apiKey = await registry.getApiKey(model);
+	const again = await streamSimple(model, context, { apiKey, sessionId: "broken-reply-again", cwd: agentDir }).result();
+	assert.equal(again.stopReason, "toolUse", again.errorMessage);
+	assert.deepEqual(again.content.map(({ id }) => id), ["again"]);
+	await new Promise(setImmediate);
+}
+console.log("ok   a reply that breaks off keeps its complete calls and drops the one that was cut");
 
 {
 	const frame = event => ({ type: "stream_event", event });

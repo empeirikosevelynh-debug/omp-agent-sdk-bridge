@@ -2085,6 +2085,169 @@ console.log("ok   tool results wait for a large cache write to be readable; an e
 }
 console.log("ok   /btw follow-ups resume their mirror until the main conversation changes; one-off side requests drop theirs");
 
+// A side question starts from the SDK's copy of the conversation it is about, through the latest request that got a
+// reply. Here the test writes the transcript that Claude Code would.
+{
+	const { statSync } = await import("node:fs");
+	const { markSideRequestStart } = await import("@oh-my-pi/pi-ai/utils/block-symbols");
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const cwd = process.env.PI_CODING_AGENT_DIR;
+	const main = { sessionId: "omp-copied", cwd };
+	const user = (text) => ({ role: "user", content: [{ type: "text", text }], timestamp: 1 });
+	const reminder = () => { const note = { ...user("reminder"), role: "developer" }; markSideRequestStart(note); return note; };
+	const folder = dirname(sessionPath("any", cwd));
+	const file = () => sessionPath(__test.getSharedSession(main.sessionId).sessionId, cwd);
+
+	const entriesOf = (path) => readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse).filter((entry) => entry.message || entry.attachment);
+	const textOf = (content) => typeof content === "string" ? content : content.map((block) => block.text ?? block.name?.replace("mcp__custom-tools__", "") ?? textOf(block.content)).join(" + ");
+	/** Every entry's text, or the kind of note that Claude Code added by itself. */
+	const said = (path) => entriesOf(path).map((entry) => entry.attachment?.type ?? textOf(entry.message.content));
+	const text = (words) => ({ type: "text", text: words });
+	const claudeCode = () => {
+		const { sessionId = queries.at(-1).options.resume } = queries.at(-1).options;
+		const path = sessionPath(sessionId, cwd);
+		const write = (type, rest) => {
+			const uuid = crypto.randomUUID();
+			const parentUuid = existsSync(path) ? entriesOf(path).at(-1).uuid : null;
+			appendFileSync(path, `${JSON.stringify({ type, uuid, parentUuid, sessionId, isSidechain: false, cwd, version: "2.1.357", timestamp: new Date().toISOString(), ...rest })}\n`);
+			return uuid;
+		};
+		return {
+			/** A request that ends with this message and a note of Claude Code's own, and the reply to it. */
+			*answers(message, reply) {
+				const uuid = write("user", { message: { role: "user", content: message } });
+				write("attachment", { attachment: { type: "note" } });
+				yield { type: "user", uuid, message: { role: "user", content: message } };
+				const id = `msg_${uuid}`;
+				const calls = reply.type === "tool_use";
+				for (const event of [
+					{ type: "message_start", message: { id } },
+					{ type: "content_block_start", index: 0, content_block: calls ? { ...reply, input: {} } : text("") },
+					{ type: "content_block_delta", index: 0, delta: calls ? { type: "input_json_delta", partial_json: "{}" } : { type: "text_delta", text: reply.text } },
+					{ type: "content_block_stop", index: 0 },
+					{ type: "message_delta", delta: { stop_reason: calls ? "tool_use" : "end_turn" } },
+					{ type: "message_stop" },
+				]) yield { type: "stream_event", event };
+				write("assistant", { message: { role: "assistant", id, model: model.id, content: [reply] } });
+			},
+		};
+	};
+	const readCall = (id) => ({ type: "tool_use", id, name: "mcp__custom-tools__read", input: {} });
+	/** Waits for OMP's result of a call, as Claude Code does. */
+	const result = async (id) => {
+		const { content } = await withToolClient(queries.at(-1).options.mcpServers["custom-tools"], (client) =>
+			client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(5000) }));
+		return [{ type: "tool_result", tool_use_id: id, content }];
+	};
+	const send = (history) => registered.streamSimple(model, { ...context, messages: history }, main).result();
+	/** Asks a question about `history`. Resolves with the answer, the SDK's options and what the resumed session said, if anything was sent. */
+	const ask = async (name, history, { of = main, question = [reminder(), user("Q")], batch = [assistant("A"), success("A")], ...opts } = {}) => {
+		const before = queries.length;
+		let session;
+		const answer = await run(async function* () {
+			session = said(sessionPath(queries.at(-1).options.resume, cwd));
+			yield* batch;
+		}, { ...context, messages: [...history, ...question] }, { ...of, sessionId: `${of.sessionId}:side:${name}`, parentSessionId: of.sessionId, ...opts });
+		return { answer, session, options: queries[before]?.options };
+	};
+
+	const prompt = [user("main question")];
+	const call = await run(async function* () {
+		const claude = claudeCode();
+		yield* claude.answers([text("main question")], readCall("toolu_copied"));
+		yield* claude.answers(await result("toolu_copied"), text("main answer"));
+		yield success("main answer");
+	}, { ...context, messages: prompt }, main);
+	assert.equal(call.stopReason, "toolUse", call.errorMessage);
+	const mainQuery = queries.at(-1);
+	const running = [...prompt, call];
+	const before = { files: readdirSync(folder).sort(), size: statSync(file()).size };
+
+	const oneOff = await ask("one-off", running);
+	assert.equal(oneOff.answer.content[0].text, "A", oneOff.answer.errorMessage);
+	assert.deepEqual(oneOff.session, ["main question", "note", "read", "No result provided"], "Claude Code's own entries, then the call that still runs");
+	assert.ok(oneOff.options.resumeSessionAt, "Claude Code would add a reply of its own after results that end a session");
+	assert.equal(oneOff.options.forkSession, undefined);
+	assert.deepEqual({ files: readdirSync(folder).sort(), size: statSync(file()).size }, before, "the copy is gone, and the conversation's own session untouched");
+	assert.equal(mainQuery.closed, false);
+
+	const btw = "conversation:btw:copied:0";
+	const question = [reminder(), user("Q1")];
+	const { options: { resume: copied } } = await ask(btw, running, { question });
+	question.push({ ...priorAnswer, content: [text("A")] }, user("Q2"));
+	const followUp = await ask(btw, running, { question });
+	assert.equal(followUp.options.resume, copied, "a follow-up goes on in its own session");
+	assert.equal(followUp.options.resumeSessionAt, undefined);
+
+	const read = [...running, toolResult("toolu_copied", "file text")];
+	const answer = await send(read);
+	await new Promise(setImmediate);
+	assert.equal(answer.content[0].text, "main answer", answer.errorMessage);
+	const done = [...read, answer];
+	const later = await ask(btw, done, { question });
+	assert.deepEqual(later.session, ["main question", "note", "read", "file text", "note", "main answer", "reminder", "Q1", "A"], "a new copy once the conversation has moved on");
+	assert.equal(later.options.resumeSessionAt, undefined, "a session that ends with a reply is resumed as it is");
+	assert.equal(existsSync(sessionPath(copied, cwd)), false, "it replaces the old one");
+
+	const converted = ["main question", "read", "file text", "main answer"];
+	assert.deepEqual((await ask("no-tools", done, { toolChoice: "none" })).session, converted, "without tools nothing can be read from the cache");
+	assert.deepEqual((await ask("edited", [user("edited question"), ...done.slice(1)])).session, ["edited question", ...converted.slice(1)], "OMP changed what was sent");
+
+	const transcript = readFileSync(file(), "utf8");
+	writeFileSync(file(), "");
+	setTimeout(() => writeFileSync(file(), transcript), 120);
+	assert.equal((await ask("late", done)).session[1], "note", "Claude Code writes its entries a moment after it reports them");
+	writeFileSync(file(), "");
+	assert.deepEqual((await ask("missing", done)).session, converted, "a question doesn't wait for them forever");
+	writeFileSync(file(), transcript);
+
+	const { request } = __test.getSharedSession(main.sessionId);
+	request.readableAt = Date.now() + 150;
+	assert.equal((await ask("held", done)).session[1], "note");
+	assert.ok(Date.now() >= request.readableAt, "a question waits until a large cache write can be read");
+	request.readableAt = Date.now() + 60_000;
+	let kept = readdirSync(folder).sort();
+	const controller = new AbortController();
+	setTimeout(() => controller.abort(), 50);
+	const cancelled = await ask("cancelled", done, { signal: controller.signal });
+	assert.equal(cancelled.answer.stopReason, "aborted", "a waiting question can be cancelled");
+	assert.equal(cancelled.options, undefined);
+	assert.deepEqual(readdirSync(folder).sort(), kept, "a cancelled question leaves no copy");
+	request.readableAt = 0;
+	const charged = await ask("charged", done, { batch: [overage, success("never")] });
+	assert.match(charged.answer.errorMessage, /Extra Usage/);
+	assert.deepEqual(readdirSync(folder).sort(), kept, "nor does one that stops for Extra Usage");
+
+	// A message typed during a call that Claude Code hasn't taken in when its next reply starts.
+	messages = async function* (closed, input) {
+		const claude = claudeCode();
+		yield* claude.answers([text("next question")], readCall("toolu_typed"));
+		// The SDK writes a message out, then asks for the next one.
+		void input.next().then(() => input.next());
+		yield* claude.answers(await result("toolu_typed"), readCall("toolu_after"));
+		await closed;
+	};
+	const next = [...done, user("next question")];
+	const typed = [...next, await send(next), toolResult("toolu_typed", "more text"), user("typed meanwhile")];
+	const unread = [...typed, await send(typed)];
+	const waiting = await ask("typed", unread);
+	assert.deepEqual(waiting.session.slice(6), ["next question", "note", "read", "more text", "typed meanwhile", "read", "No result provided"], "the question has it nevertheless");
+
+	// A hook of the user's can refuse a request once OMP's session is known.
+	const { runner, options: bound } = await hostBinding(await bind(), SessionManager.create(cwd, join(agentDir, "journal-copied")));
+	const reply = await run(async function* () {
+		yield* claudeCode().answers([text("main question")], text("main answer"));
+		yield success("main answer");
+	}, { ...context, messages: prompt }, bound);
+	kept = readdirSync(folder).sort();
+	const refused = await ask("refused", [...prompt, reply], { of: bound, onPayload: async () => { throw new Error("refused by a hook"); } });
+	assert.equal(refused.answer.errorMessage, "refused by a hook");
+	assert.equal(refused.options, undefined);
+	assert.deepEqual(readdirSync(folder).sort(), kept, "a refused question leaves no copy");
+	await runner.emit({ type: "session_switch", reason: "new" });
+}
+console.log("ok   side questions start from a copy of the conversation's latest request, and leave nothing behind");
+
 // OMP's Auto-Learn capture runs on a copy of the main conversation under a new
 // session ID, with the main session as its promptCacheKey. It forks the main
 // mirror instead of rebuilding one, and the fork is dropped when it finishes.

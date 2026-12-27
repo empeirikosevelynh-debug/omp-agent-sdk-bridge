@@ -20,6 +20,7 @@ import { getAgentDir, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
 import { clearStreamingPartialJson, getStreamingPartialJson, kStreamingLastParseLen, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { createSession, deleteSession, getClaudeDir, repairToolPairing, type Session } from "cc-session-io";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { setTimeout as wait } from "node:timers/promises";
 import { appendToSession, extendCleanSession as _extendCleanSession, requestEnd, sessionFileBytes, sessionFileHasEntry, sessionPath, writeNewMirror, type ToolRound } from "./session-extend.js";
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "fs";
 import { dirname, join, resolve } from "path";
@@ -321,9 +322,9 @@ interface SessionState {
 	// Claude Code's transcript entry for finalAssistant: a fork resumes up to it,
 	// so anything appended to the file after the turn stays out of the fork.
 	finalUuid?: string;
-	// The latest request that got a reply: the SDK's id of the message it ended with, and
-	// how many of OMP's messages it held. A side question copies the file up to there.
-	request?: { uuid: string; cursor: number };
+	// The latest request that got a reply: the SDK's id of the message it ended with, how many of OMP's
+	// messages it held, and when its cache write is readable. A side question copies the file up to there.
+	request?: { uuid: string; cursor: number; readableAt: number };
 }
 
 type SdkOptions = NonNullable<Parameters<typeof query>[0]["options"]>;
@@ -1373,26 +1374,30 @@ function extendCleanSession(
 }
 
 /** A copy of a session's file, holding OMP's first `cursor` messages. */
-interface SessionCopy { sessionId: string; cursor: number }
+interface SessionCopy { sessionId: string; cursor: number; heldMs: number }
 
 /**
  * Copies a conversation through its latest request, for a side question about it. Claude Code's own entries repeat
  * that request exactly, so the question reads it from the prompt cache. A session converted from OMP's messages
  * matches it no further than the system prompt. Undefined if there is no such request, or OMP has changed it since.
  */
-async function copyLatestRequest(parent: SessionState, history: readonly string[], cwd: string): Promise<SessionCopy | undefined> {
+async function copyLatestRequest(parent: SessionState, history: readonly string[], cwd: string, signal?: AbortSignal): Promise<SessionCopy | undefined> {
 	const { request, sessionId } = parent;
 	if (!request || parent.cwd !== cwd || !historyMatches(parent.history, history, request.cursor)) return undefined;
+	const { uuid, cursor, readableAt } = request;
 	try {
-		let end = requestEnd(sessionId, cwd, request.uuid);
+		let end = requestEnd(sessionId, cwd, uuid);
 		// Claude Code writes its entries a moment after it reports them.
 		for (let tries = 0; end === undefined && tries < 10; tries++) {
-			await new Promise((resolve) => { setTimeout(resolve, 50); });
-			end = requestEnd(sessionId, cwd, request.uuid);
+			await wait(50);
+			end = requestEnd(sessionId, cwd, uuid);
 		}
 		if (end !== undefined) {
 			const copy = await forkSession(sessionId, { dir: cwd, upToMessageId: end });
-			return { sessionId: copy.sessionId, cursor: request.cursor };
+			// Like tool results, a question must not outrun a large cache write (cache-settle.ts).
+			const heldMs = Math.max(0, readableAt - Date.now());
+			if (heldMs) await wait(heldMs, undefined, { signal }).catch(() => {});
+			return { sessionId: copy.sessionId, cursor, heldMs };
 		}
 	} catch { /* The question gets a rebuilt session instead. */ }
 	debug(`could not copy session ${sessionId.slice(0, 8)} for a side question`);
@@ -1401,9 +1406,9 @@ async function copyLatestRequest(parent: SessionState, history: readonly string[
 
 /**
  * Makes a copy the session of a side question, with what OMP's question holds beyond the copied request, such as the
- * reply being written. Falls back to a rebuild on any failure.
+ * reply being written. Undefined on any failure: the question gets a rebuilt session then.
  */
-function useCopy(
+function adoptCopy(
 	copy: SessionCopy,
 	key: string,
 	priorMessages: Context["messages"],
@@ -2195,9 +2200,10 @@ async function consumeQuery(
 	let requestUuid: string | undefined;
 	const noteRequest = () => {
 		const mirror = sessionSlot(queryCtx.sessionKey ?? DEFAULT_SESSION_KEY).s;
-		// While a steer waits, or in a second turn of the query, OMP's history can be ahead of the request.
-		if (!requestUuid || turnOver || queryCtx.pendingSteerUuids.size || mirror?.sessionId !== queryCtx.mirrorSessionId) return;
-		mirror.request = { uuid: requestUuid, cursor: queryCtx.history.length };
+		// While a message waits, or in a second turn of the query, OMP's history can be ahead of the request.
+		if (!requestUuid || turnOver || queryCtx.pendingSteerUuids.size || queryCtx.deferredUserMessages.length ||
+			mirror?.sessionId !== queryCtx.mirrorSessionId) return;
+		mirror.request = { uuid: requestUuid, cursor: queryCtx.history.length, readableAt: queryCtx.cacheReadableAt };
 	};
 
 	for await (const message of sdkQuery) {
@@ -2740,7 +2746,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	let copy: SessionCopy | undefined;
 	if (parent && (!slot.s || slot.s.needsRebuild || slot.s.cwd !== cwd || hasDiverged(slot.s, start, history))) {
 		const copyEpoch = owner.epoch;
-		copy = await copyLatestRequest(parent, history, cwd);
+		copy = await copyLatestRequest(parent, history, cwd, options?.signal);
 		if (options?.signal?.aborted || owner.epoch !== copyEpoch) {
 			if (copy) removeMirror(copy.sessionId, cwd);
 			throw new Error("Session ended before dispatch");
@@ -2773,6 +2779,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	queryCtx.deliveredToolIds = resultIds ? [...resultIds] : undefined;
 	queryCtx.historyRewriteAt = historyRewriteAt;
 	queryCtx.history = history;
+	queryCtx.heldMs = copy?.heldMs ?? 0;
 
 	// OMP's Auto-Learn capture names the main conversation as its promptCacheKey.
 	const cacheKey = (options as { promptCacheKey?: string } | undefined)?.promptCacheKey;
@@ -2787,7 +2794,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		env = childEnv(runtime, { maxOutputTokens: maxTokens, conversation: true });
 		if (persistent) {
 			let prior = start === context.messages.length ? context.messages : context.messages.slice(0, start);
-			const copied = copy && useCopy(copy, sessionKey, prior, cwd, history, customToolNameToSdk, cliModel);
+			const copied = copy && adoptCopy(copy, sessionKey, prior, cwd, history, customToolNameToSdk, cliModel);
 			if (snapshot) prior = withoutSignedThinking(prior, snapshot.unsignedFrom);
 			syncResult = copied ?? syncSharedSession(prior, cwd, customToolNameToSdk, cliModel, sessionKey, replacement !== undefined, history, forkSource);
 		} else {
@@ -2797,6 +2804,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 			syncResult = { sessionId: null, path: "clean-start" };
 		}
 	} catch (error) {
+		if (copy) removeMirror(copy.sessionId, cwd);
 		if (forkSource && !autoLearnCapture) discardWarmRecipe(owner);
 		failTurn(queryCtx, sessionKey, errorMessage(error));
 		return stream;
@@ -2914,7 +2922,17 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 	let retired = false;
 	let mirrorId = freshSessionId ?? resumeSessionId;
 	queryCtx.mirrorSessionId = mirrorId;
-	if (dispatch) await dispatch();
+	const dropEphemeralMirror = () => {
+		if (!persistent || !mirrorId || !ephemeral) return;
+		if (slot.s?.sessionId === mirrorId) slot.s = null;
+		removeMirror(mirrorId, cwd);
+	};
+	try {
+		if (dispatch) await dispatch();
+	} catch (error) {
+		dropEphemeralMirror();
+		throw error;
+	}
 	const started = startQuery({ prompt: promptStream.stream, options: queryOptions });
 	const { sdkQuery, ready } = started;
 	let turnSignal: AbortSignal | undefined;
@@ -2958,10 +2976,7 @@ async function streamOwnedTurn(model: Model<any>, context: Context, options: Sim
 		queryCtx.promptStream = null;
 		queryCtx.pendingSteerUuids.clear();
 		queryCtx.unreadAgentUuids.clear();
-		if (persistent && mirrorId && !retired && ephemeral) {
-			if (slot.s?.sessionId === mirrorId) slot.s = null;
-			removeMirror(mirrorId, cwd);
-		}
+		if (!retired) dropEphemeralMirror();
 	};
 	queryCtx.retire = () => {
 		retired = true;

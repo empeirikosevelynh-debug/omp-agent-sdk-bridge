@@ -46,6 +46,12 @@ export function agentOf(request) {
 	const text = conversation(request);
 	return text.includes(MAIN) ? "Main" : text.match(/SUBTASK-(\w+)/)?.[1];
 }
+/** When a question of `sideQuestions` was asked, or undefined for any other request. */
+export const askedOnTheSide = (request) => conversation(request).match(/SIDE-QUESTION (.*)/)?.[1];
+/** What the prompt cache compares: tools, system prompt and messages, block by block, without the marks for the cache. */
+export const promptBlocks = ({ tools, system, messages }) => [
+	...tools, ...blocksOf(system), ...messages.flatMap(({ role, content }) => blocksOf(content).map((block) => ({ role, ...block }))),
+].map(({ cache_control, ...block }) => block);
 
 // --- The scripted model ---
 
@@ -56,7 +62,7 @@ export const OVERLOADED = { type: "overloaded_error", message: "Overloaded" };
 
 const say = (text) => ({ type: "text", text });
 /** A block's text the way it is streamed. */
-const wireText = (block) => block.type === "tool_use" ? JSON.stringify(block.input) : block.text;
+const wireText = (block) => block.type === "tool_use" ? JSON.stringify(block.input) : block.thinking ?? block.text;
 
 /**
  * An orchestrator that dispatches `plan.tasks` in one `task` call, waits for every
@@ -68,8 +74,10 @@ const wireText = (block) => block.type === "tool_use" ? JSON.stringify(block.inp
  * - plan.second: { after, tasks }: tasks it dispatches once `after` results are in and the other subagents are busy
  * - plan.followUp: with every result in, it sends each subagent another message and waits for the answers
  * - plan.remark, task.remark: text after the `task` call, or after the subagent's `write` call
- * - plan.cut: { before, error }: the first reply with the text `before` breaks off there, because the connection
- *   drops or, with `error`, because the API reports that error, such as OVERLOADED
+ * - plan.cut: { before, error, pause }: the first reply with the text `before` breaks off there, because the connection
+ *   drops or, with `error`, because the API reports that error, such as OVERLOADED. With `pause`, it goes on after so
+ *   many milliseconds
+ * - plan.thinks: every reply starts with signed thinking
  * - task.delay: milliseconds the subagent's first reply takes
  * - task.busy: seconds the subagent spends in its first tool call
  * - task.ask: the subagent messages Main before it finishes
@@ -82,6 +90,7 @@ export function orchestrator(plan) {
 	const call = (name, input) => ({ type: "tool_use", name: plan.shortNames ? name : `mcp__custom-tools__${name}`, input });
 	const busy = new Set();
 	let { cut } = plan;
+	let thoughts = 0;
 	const dispatch = (tasks, beside = []) => ({ blocks: [...beside, call("task", {
 		context: "# Goal\nSHARED-CONTEXT for every subagent",
 		tasks: tasks.map((task) => ({
@@ -91,6 +100,7 @@ export function orchestrator(plan) {
 		})),
 	}), ...remark(plan)] });
 	const reply = (request) => {
+		if (askedOnTheSide(request)) return { blocks: [say("SIDE-ANSWER")] };
 		const agent = agentOf(request);
 		const text = conversation(request);
 		const calls = request.messages.flatMap((message) => blocksOf(message.content)).filter((block) => block.type === "tool_use");
@@ -131,6 +141,7 @@ export function orchestrator(plan) {
 	};
 	return (request) => {
 		const answer = reply(request);
+		if (plan.thinks && answer.blocks) answer.blocks.unshift({ type: "thinking", thinking: "Considering it.", signature: `signed-${++thoughts}` });
 		if (!cut || !answer.blocks?.some((block) => wireText(block).includes(cut.before))) return answer;
 		const broken = { ...answer, cut };
 		cut = undefined;
@@ -163,19 +174,25 @@ async function mockApi(decide) {
 		const send = (event) => res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
 		send({ type: "message_start", message });
 		for (const [index, block] of content.entries()) {
-			const tool = block.type === "tool_use";
 			const text = wireText(block);
 			const end = cut ? text.indexOf(cut.before) : -1;
-			const sent = end < 0 ? text : text.slice(0, end);
-			send({ type: "content_block_start", index, content_block: tool ? { type: "tool_use", id: block.id, name: block.name, input: {} } : { type: "text", text: "" } });
-			send({ type: "content_block_delta", index, delta: tool ? { type: "input_json_delta", partial_json: sent } : { type: "text_delta", text: sent } });
+			const delta = (part) => send({ type: "content_block_delta", index, delta: {
+				tool_use: { type: "input_json_delta", partial_json: part }, thinking: { type: "thinking_delta", thinking: part }, text: { type: "text_delta", text: part },
+			}[block.type] });
+			send({ type: "content_block_start", index, content_block: {
+				tool_use: { ...block, input: {} }, thinking: { type: "thinking", thinking: "", signature: "" }, text: { type: "text", text: "" },
+			}[block.type] });
+			delta(end < 0 ? text : text.slice(0, end));
 			if (end >= 0) {
 				// What was sent has to arrive before the connection goes.
-				await new Promise((resolve) => { setTimeout(resolve, 300); });
-				if (!cut.error) return req.socket.destroy();
-				send({ type: "error", error: cut.error });
-				return res.end();
+				await new Promise((resolve) => { setTimeout(resolve, cut.pause ?? 300); });
+				if (cut.pause) delta(text.slice(end));
+				else if (cut.error) {
+					send({ type: "error", error: cut.error });
+					return res.end();
+				} else return req.socket.destroy();
 			}
+			if (block.signature) send({ type: "content_block_delta", index, delta: { type: "signature_delta", signature: block.signature } });
 			send({ type: "content_block_stop", index });
 		}
 		send({ type: "message_delta", delta: { stop_reason: stop, stop_sequence: null }, usage: { output_tokens: 20 } });
@@ -204,9 +221,11 @@ after(async () => {
  * `prompt` is typed at the start. With `typed`, OMP stays open like its terminal UI, and each
  * entry ({ on, text }) is typed during the turn, once `on` happened: a tool name (that tool
  * started) or "<subagent> done".
+ * With `sideQuestions`, every agent asks one of OMP's side questions whenever it runs a command, once while it writes
+ * its report, and after its turn.
  * `config` is OMP's config.yml, `env` is added to the child's otherwise bare environment.
  */
-export async function runOmp(t, { prompt, plan, typed, config = "", env = {}, timeout = 60_000 }) {
+export async function runOmp(t, { prompt, plan, typed, sideQuestions, config = "", env = {}, timeout = 60_000 }) {
 	const home = mkdtempSync(join(homes, "home-"));
 	const api = await mockApi(orchestrator(plan));
 	t.after(() => api.close());
@@ -214,6 +233,8 @@ export async function runOmp(t, { prompt, plan, typed, config = "", env = {}, ti
 	const temp = join(home, "tmp");
 	for (const dir of [project, temp, join(home, ".omp", "agent")]) mkdirSync(dir, { recursive: true });
 	writeFileSync(join(home, ".omp", "agent", "config.yml"), config);
+	const questions = join(home, "side-questions.mjs");
+	if (sideQuestions) writeFileSync(questions, `export default ${askOnTheSide}`);
 	writeFileSync(join(project, "AGENTS.md"), "PROJECT-RULE: keep files short.\n");
 	const childEnv = {
 		...Object.fromEntries(["PATH", "Path", "SystemRoot", "ComSpec", "PATHEXT"].flatMap((name) => process.env[name] ? [[name, process.env[name]]] : [])),
@@ -229,12 +250,27 @@ export async function runOmp(t, { prompt, plan, typed, config = "", env = {}, ti
 	await git("add", ".");
 	await git("commit", "-qm", "init");
 
-	const args = [omp, "--approval-mode", "yolo", "-e", join(root, "src", "index.ts"), "--model", MODEL];
+	const args = [omp, "--approval-mode", "yolo", "-e", join(root, "src", "index.ts"), ...(sideQuestions ? ["-e", questions] : []), "--model", MODEL];
 	const { code, output } = typed
 		? await run("bun", [...args, "--mode", "rpc"], { cwd: project, env: childEnv, timeout, drive: rpcDriver(prompt, typed) })
 		: await run("bun", [...args, "-p", prompt], { cwd: project, env: childEnv, timeout });
 	const of = (agent) => api.requests.filter((request) => agentOf(request) === agent);
 	return { code, output, project, requests: api.requests, main: of("Main"), of };
+}
+
+/** An OMP extension, written to a file by `runOmp`. OMP itself asks how far a subagent is only after two minutes, and only on a real screen. */
+function askOnTheSide(pi) {
+	const ask = (ctx, when) => setTimeout(() => {
+		ctx.runEphemeralTurn({ promptText: "SIDE-QUESTION " + when }).catch((error) => console.error("A side question failed:", error));
+	});
+	let written = false;
+	pi.on("tool_execution_start", (event, ctx) => { if (event.toolName === "bash") ask(ctx, "during a command"); });
+	pi.on("message_update", (event, ctx) => {
+		if (written || event.assistantMessageEvent.type !== "text_delta") return;
+		written = true;
+		ask(ctx, "in the middle of a reply");
+	});
+	pi.on("agent_end", (_event, ctx) => { ask(ctx, "after the turn"); });
 }
 
 function run(command, args, { cwd, env, timeout, drive }) {

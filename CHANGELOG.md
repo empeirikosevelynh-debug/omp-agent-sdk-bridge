@@ -16,6 +16,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The README's terms section quotes Anthropic's pages exactly, adds the one on third-party tools, and marks the project's own cautions as such.
 
 ### Fixed
+- The README's steps for a local checkout install the bridge's packages first. Without them OMP could fail to load the bridge with "Cannot find package '@anthropic-ai/claude-agent-sdk'". A new section says how to repair that.
 - Claude reads OMP's tool descriptions in full. Claude Code cut them at 4,096 characters, so Claude could miss some of the agents that the `task` tool lists.
 - Give subagents the instructions OMP wrote for them: their role, the shared context, how to reach other agents and how to finish.
 - Stop presenting a subagent's result or question as your message when it arrives while Claude is working.

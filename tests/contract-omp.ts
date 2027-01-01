@@ -1,8 +1,8 @@
 // Contract checks against the installed OMP packages. They catch upstream drift that
 // unit tests with synthetic input can't: a renamed prompt section, a moved marker, a
 // config-loading change. Run through tests/run-contract.mjs, which prepares a throwaway
-// agent dir (OCB_CONTRACT_DIR) so the user's real PERSONALITY.md / config are never read.
-// Needs bun: OMP's sources use bun text imports. This file only reads.
+// agent dir (OCB_CONTRACT_DIR) and home, so the user's real PERSONALITY.md / config are
+// never read or written. Needs bun: OMP's sources use bun text imports.
 
 import { join } from "node:path";
 import { ccChildEnv } from "../src/child-env.ts";
@@ -13,6 +13,8 @@ if (!agentDir) {
 	process.exit(2);
 }
 process.env.PI_CODING_AGENT_DIR = agentDir;
+// Unpinned, starting an OMP session looks up the newest Codex client online.
+process.env.PI_AI_CODEX_CLIENT_VERSION = "0.0.0";
 
 let failures = 0;
 function check(name: string, ok: boolean, detail = ""): void {
@@ -48,6 +50,48 @@ try {
 	const append = composeAppend(parts) ?? "";
 	check("OMP's harness role line is not forwarded", !append.includes("trusted coding assistant"));
 	check("OMP's tool policy section is not forwarded", !append.includes("Tool Policy") && !append.includes("# Specialized Tools"));
+	check("a main conversation has no subagent instructions", parts.subagent === undefined, JSON.stringify(parts.subagent?.slice(0, 200)));
+
+	// Only OMP's own runner writes a subagent's prompt, so start one there. Its provider keeps
+	// the prompt it is handed, the way the bridge gets it, and stops the run.
+	const { AuthStorage } = await import("@oh-my-pi/pi-ai");
+	const { ModelRegistry } = await import("@oh-my-pi/pi-coding-agent/config/model-registry");
+	const { Settings } = await import("@oh-my-pi/pi-coding-agent/config/settings");
+	const { runSubprocess } = await import("@oh-my-pi/pi-coding-agent/task/executor");
+	const stop = new AbortController();
+	let subagentPrompt: string[] = [];
+	const provider = {
+		api: "contract", baseUrl: "contract", apiKey: "unused",
+		models: [{
+			id: "model", name: "Contract", reasoning: false, input: ["text"], contextWindow: 200_000, maxTokens: 8_000,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		}],
+		streamSimple(_model: unknown, context: { systemPrompt: string[] }) {
+			subagentPrompt = context.systemPrompt;
+			stop.abort();
+			throw new Error("nothing is sent");
+		},
+	} as never;
+	const authStorage = await AuthStorage.create(join(agentDir, "agent.db"));
+	const modelRegistry = new ModelRegistry(authStorage, join(agentDir, "models.yml"));
+	modelRegistry.registerProvider("contract", provider, "contract");
+	const run = await runSubprocess({
+		cwd: agentDir, id: "Contract", index: 0, task: "CONTRACT ASSIGNMENT", context: "CONTRACT SHARED CONTEXT",
+		agent: { name: "contract", description: "", systemPrompt: "CONTRACT SUBAGENT ROLE", source: "user" },
+		modelOverride: "contract/model", settings: Settings.isolated(), authStorage, modelRegistry, signal: stop.signal,
+		contextFiles: [], skills: [], rules: [], enableLsp: false, enableMCP: false,
+		preloadedPreparedExtensions: [{ path: "contract", resolvedPath: "contract", factory: (pi: any) => pi.registerProvider("contract", provider), error: null }],
+	} as never);
+
+	const ownBlock = subagentPrompt.at(-1) ?? "";
+	const subagentAppend = composeAppend(extractOmpPromptParts(subagentPrompt)) ?? "";
+	check("a subagent's role, shared context and completion rules are forwarded word for word",
+		["⁂ Role\nCONTRACT SUBAGENT ROLE", "CONTRACT SHARED CONTEXT", "⁂ Completion"].every((text) => ownBlock.includes(text)) &&
+			subagentAppend.endsWith(`\n\n${ownBlock}`),
+		JSON.stringify({ error: run.error, blocks: subagentPrompt.map((block) => block.slice(0, 60)) }));
+	check("the <critical> rules OMP writes for a subagent come right before them",
+		/verification is main agent's job[^<]*<\/critical>\n\n$/.test(subagentAppend.slice(0, -ownBlock.length)),
+		JSON.stringify(subagentAppend.slice(0, -ownBlock.length).slice(-400)));
 
 	// Config: provider settings are global-only; a project can only narrow AskClaude.
 	const { loadConfig } = await import("../src/config.ts");
@@ -107,7 +151,7 @@ try {
 	const model = { id: "claude-haiku-5-5", api: "claude-bridge", provider: "claude-bridge" } as never;
 	qc.resetTurnState(model);
 	qc.currentPiStream = { push() {}, end() {} } as never;
-	const feed = (event: unknown) => __test.processStreamEvent({ type: "stream_event", event } as never, new Map(), model, qc);
+	const feed = (event: unknown) => __test.processStreamEvent({ type: "stream_event", event } as never, new Map([[`${MCP_TOOL_PREFIX}write`, "write"]]), model, qc);
 	feed({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_1", name: `${MCP_TOOL_PREFIX}write`, input: {} } });
 	feed({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: "{\"path\": \"a.txt\", \"content\": \"Rain ta" } });
 	const streaming = qc.turnBlocks[0];

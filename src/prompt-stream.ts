@@ -116,3 +116,9 @@ export function userMessage(content: SDKUserMessage["message"]["content"], prior
 		...(priority ? { priority } : {}),
 	};
 }
+
+/** Text the user didn't write, such as another agent's output, in the form the SDK documents
+ *  for it. Claude Code tells Claude so, and runs no command or `@path` in it. */
+export function agentMessage(...args: Parameters<typeof userMessage>): SDKUserMessage {
+	return { ...userMessage(...args), isSynthetic: true, client_composed: true };
+}

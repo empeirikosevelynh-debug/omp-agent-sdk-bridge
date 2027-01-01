@@ -10,7 +10,7 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { makePromptStream, userMessage } from "../src/prompt-stream.js";
+import { agentMessage, makePromptStream, userMessage } from "../src/prompt-stream.js";
 
 const text = (msg) => msg.message.content[0].text;
 
@@ -67,6 +67,14 @@ describe("makePromptStream", () => {
 		// uuid is deliberately omitted — no dedup needed, and it would trigger a
 		// session lookup in CC's stdin loop.
 		assert.equal(msg.uuid, undefined);
+	});
+
+	it("marks another agent's text as not typed by the user, with no origin", () => {
+		const content = [{ type: "text", text: "Alpha is done" }];
+		assert.deepStrictEqual(agentMessage(content, "next"), {
+			type: "user", message: { role: "user", content }, parent_tool_use_id: null, priority: "next",
+			isSynthetic: true, client_composed: true,
+		});
 	});
 
 	it("rejects a push after end instead of hanging", async () => {

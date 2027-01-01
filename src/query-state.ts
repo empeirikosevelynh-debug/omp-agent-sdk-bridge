@@ -3,7 +3,7 @@
 //
 // Extracted from index.ts so tests can import without activating the extension.
 
-import type { AssistantMessage, AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
+import type { AssistantMessage, AssistantMessageEventStream, Model, SimpleStreamOptions } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 import type { McpResult } from "./extract-tool-results.js";
 import type { PromptStream } from "./prompt-stream.js";
 import type { Query, SDKMessage, SDKRateLimitInfo } from "@anthropic-ai/claude-agent-sdk";
@@ -39,6 +39,8 @@ export class QueryContext {
 	retire: (() => void) | undefined;
 	/** The session file this query resumed, whose tool rounds a rollback can keep. */
 	mirrorSessionId: string | undefined;
+	/** The SDK's id of the message that ended the latest request which got a reply. */
+	requestUuid?: string;
 	/** Only visible assistant records survive as fork targets when Claude Code loads the mirror. */
 	lastAssistantUuid?: string;
 	currentPiStream: AssistantMessageEventStream | null = null;
@@ -46,10 +48,11 @@ export class QueryContext {
 	private onRetry?: RequestObservers["onProviderRetry"];
 	history: readonly string[] = [];
 	toolAssistant?: string;
-	lastRequestMessage?: Context["messages"][number];
 	pendingToolCalls = new Map<string, PendingToolCall>();
 	pendingResults = new Map<string, McpResult>();
 	turnToolCallIds: string[] = [];
+	/** OMP runs the complete calls of a reply that broke off, and Claude Code's own words about the break are still to come. */
+	brokenBatch = false;
 	/** The tool round feeding this OMP stream, kept even after message_start. */
 	deliveredToolIds?: readonly string[];
 	rateLimitStop?: SDKRateLimitInfo;
@@ -67,6 +70,8 @@ export class QueryContext {
 	promptStream: PromptStream | null = null;
 	/** Steers written to Claude Code but not yet echoed back as consumed. */
 	pendingSteerUuids = new Set<string>();
+	/** Mid-turn messages the user didn't write, until a reply shows that Claude has read them. */
+	unreadAgentUuids = new Set<string>();
 	/** Set by the abort handler; a tool-result hold that wakes after it delivers nothing. */
 	aborted = false;
 	/** When this query's latest large cache write is readable (cache-settle.ts); 0 for none. */

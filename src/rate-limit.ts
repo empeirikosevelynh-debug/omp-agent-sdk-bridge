@@ -120,10 +120,29 @@ export function rateLimitNotice(
 
 // Known API error texts that mean "this would be (or was refused as) Extra Usage".
 const EXTRA_USAGE_ERROR = /extra usage|out of extra usage|third-party apps now draw/i;
+// "Third-party apps now draw from your extra usage, not your plan limits": Anthropic does
+// not serve the request from the plan, however much of it is left. The text names the
+// limits without being one, so neither OMP nor Claude may take it for one that resets.
+const PLAN_REFUSAL = /third-party apps now draw/i;
+
+/** True when a request failed because Anthropic serves it only as Extra Usage. */
+export function isExtraUsageError(message: string): boolean {
+	return EXTRA_USAGE_ERROR.test(message);
+}
 
 /** Rewrites a Claude Code error into something actionable, or returns it unchanged. */
 export function explainClaudeError(message: string): string {
-	if (EXTRA_USAGE_ERROR.test(message)) {
+	if (isExtraUsageError(message)) {
+		// Waiting helps only if the text names a reset, and never with a refusal. Otherwise the request takes
+		// credits, and "top up" tells OMP's classifier so: it reports the error instead of waiting.
+		if (PLAN_REFUSAL.test(message) || !/\bresets?\b/i.test(message)) {
+			// Claude Code can suggest a new session in the same message, which is no way around it either.
+			return `${message}\n\nAnthropic does not serve this request from the Claude plan, and sending it again, here or ` +
+				`in a new session, will not change that. The bridge does not try to avoid that classification. The work ` +
+				`stops here until the user decides how to go on: turn on or top up usage credits at ` +
+				`claude.ai/settings/usage and set "provider.allowExtraUsage": true in claude-bridge.json, use an API key ` +
+				`("provider.billing": "apiKey"), or use Claude Code directly.`;
+		}
 		return `${message}\n\nAnthropic routed this request to Extra Usage. The bridge does not try to avoid that ` +
 			`classification. Check claude.ai → Settings → Usage, wait for your plan window to reset, or use ` +
 			`Claude Code directly for subscription work.`;
@@ -147,9 +166,17 @@ export function explainClaudeError(message: string): string {
 const PLAN_LIMIT_ERROR = /(?:session|plan) limit/i;
 const PLAN_LIMIT_HINT = "Claude usage limit reached";
 
-/** True when a failure message is a Claude plan-limit stop. */
+/**
+ * True when a failure message is Anthropic's word on the plan: a limit, or a refusal.
+ * Callers drop its streamed text from the turn and leave the notice to OMP.
+ */
 export function isPlanLimitMessage(message: string): boolean {
-	return PLAN_LIMIT_ERROR.test(message) || message.includes(PLAN_LIMIT_HINT);
+	return PLAN_LIMIT_ERROR.test(message) || PLAN_REFUSAL.test(message) || message.includes(PLAN_LIMIT_HINT);
+}
+
+/** True when asking again can't help: the plan, its credits or the sign-in are up to the user. */
+export function needsUser(message: string): boolean {
+	return isPlanLimitMessage(message) || explainClaudeError(message) !== message;
 }
 
 /** The OMP-facing reset hint for a plan-limit stop. */
@@ -198,6 +225,8 @@ export function nextRateLimitStop(
 
 /** Use only the rejecting query's typed observation, never the usage panel. */
 export function explainRateLimitFailure(message: string, info?: SDKRateLimitInfo): string {
+	// Whatever the plan's windows say, this request is not served from it.
+	if (PLAN_REFUSAL.test(message)) return explainClaudeError(message);
 	if (info?.errorCode === "credits_required") {
 		return "Claude usage credits are required for this request (credits_required). Check your Claude billing settings before retrying.";
 	}

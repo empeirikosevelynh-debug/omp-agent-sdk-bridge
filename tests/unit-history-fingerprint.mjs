@@ -72,6 +72,13 @@ test("messageFingerprint ignores non-outbound OMP block annotations (thinking du
 	assert.equal(messageFingerprint(resultAnnotated), messageFingerprint(resultBase));
 });
 
+test("messageFingerprint ignores blocks with nothing in them, which OMP drops from a reply that broke off", () => {
+	const cut = { ...baseAssistant, content: [...baseAssistant.content, { type: "text", text: "" }, { type: "thinking", thinking: "", thinkingSignature: "" }] };
+	assert.equal(messageFingerprint(cut), messageFingerprint(baseAssistant));
+	const hidden = { ...baseAssistant, content: [...baseAssistant.content, { type: "thinking", thinking: "", thinkingSignature: "sig_2" }] };
+	assert.notEqual(messageFingerprint(hidden), messageFingerprint(baseAssistant), "thinking that is only a signature still goes back to Claude");
+});
+
 test("messageFingerprint still detects real outbound changes across every block type", () => {
 	const base = messageFingerprint(baseAssistant);
 	const variants = [

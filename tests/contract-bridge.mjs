@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSyn
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mock } from "bun:test";
-import { createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
+import { createSdkMcpServer, forkSession } from "@anthropic-ai/claude-agent-sdk";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
@@ -19,12 +19,15 @@ process.env.CLAUDE_BRIDGE_DEBUG_PATH = debugPath;
 delete process.env.CLAUDE_BRIDGE_CLI_DEBUG;
 delete process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT;
 delete process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS;
+delete process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS;
+delete process.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK;
 let messages = [];
 let accountInfo = {};
 let eagerPrompt = false;
 const queries = [];
 mock.module("@anthropic-ai/claude-agent-sdk", () => ({
 	createSdkMcpServer,
+	forkSession,
 	query({ options, prompt }) {
 		options.stderr?.("fixture-private-stderr");
 		const closed = Promise.withResolvers();
@@ -59,7 +62,6 @@ mock.module("@anthropic-ai/claude-agent-sdk", () => ({
 const { default: extension, __test } = await import("../src/index.ts");
 const { AuthStorage, streamSimple } = await import("@oh-my-pi/pi-ai");
 const AIError = await import("@oh-my-pi/pi-ai/error");
-const { AXES } = await import("@oh-my-pi/pi-catalog/compat/axes");
 const { ModelRegistry } = await import("@oh-my-pi/pi-coding-agent/config/model-registry");
 const { bindPreparedExtensions } = await import("@oh-my-pi/pi-coding-agent/extensibility/extensions/loader");
 const auth = await AuthStorage.create(join(agentDir, "bridge", "agent.db"));
@@ -83,7 +85,16 @@ const model = registry.find("claude-bridge", "claude-haiku-5-5");
 assert.ok(model, "parent can find its Claude model before subagent setup");
 const success = (text) => ({ type: "result", subtype: "success", result: text, usage: { input_tokens: 1, output_tokens: 1 } });
 const assistant = (text) => ({ type: "assistant", message: { content: [{ type: "text", text }] } });
+/** The last message of a request, which Claude Code reports before the reply. */
+const asked = (uuid = "asked") => ({ type: "user", uuid, message: { role: "user", content: "test" } });
 const overage = { type: "rate_limit_event", rate_limit_info: { status: "allowed", rateLimitType: "five_hour", isUsingOverage: true } };
+const warmUsage = { type: "stream_event", event: { type: "message_start", message: { usage: {
+	input_tokens: 2, cache_read_input_tokens: 5000, cache_creation_input_tokens: 0, output_tokens: 1,
+} } } };
+const warmThinking = { type: "stream_event", event: {
+	type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" },
+} };
+const warmReply = [warmUsage, warmThinking, { type: "stream_event", event: { type: "message_stop" } }];
 const context = {
 	systemPrompt: ["<project-context>offline regression</project-context>"],
 	tools: [{ name: "read", description: "read", parameters: { type: "object", properties: {} } }],
@@ -217,8 +228,115 @@ console.log("ok   completed assistant + result fallback emits the answer once");
 	for (const ctx of [context, summaryContext]) {
 		assert.equal((await run([{ ...success("terminal cap"), stop_reason: "max_tokens" }], ctx)).stopReason, "length");
 	}
+	/** Claude Code gives a reply up: it says why in a message of its own, and once more in the result. */
+	const givesUp = (error, why, status = null) => [
+		{ type: "assistant", message: { content: [{ type: "text", text: why }] }, error },
+		{ type: "result", subtype: "success", is_error: true, result: why, api_error_status: status, terminal_reason: "api_error" }];
+	const thought = [event({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } }),
+		event({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "plan" } }), close(0)];
+	// OMP never repeats a reply whose text is already on the screen, and goes on from that text only when the error is
+	// worded like its own for a reply that broke off. Claude Code's words must not look like a reply either, or OMP
+	// wouldn't ask again.
+	for (const [streamed, missing, ...failure] of [
+		[cut, "message_stop", "unknown", "API Error: Overloaded", 529],
+		[[], "message_start", "unknown", "API Error: Stream ended without receiving any events"],
+		[[start, ...thought], "message_stop", "server_error", "API Error: Connection lost before a response was produced. Try again."],
+		[[], "message_start", "server_error", "API Error: Repeated 529 Overloaded errors", 529],
+		// The main agent and its subagents share one login, and only one Claude Code at a time can renew it.
+		[[], "message_start", "server_error", "Failed to refresh OAuth token: another Claude Code process is refreshing it or exited mid-refresh."],
+	]) {
+		const { result, emitted } = await collect([...streamed, ...givesUp(...failure)]);
+		assert.equal(result.stopReason, "error");
+		assert.equal(emitted, streamed === cut ? "old" : "");
+		assert.equal(result.errorMessage, `Anthropic stream envelope error: stream ended before ${missing}: ${failure[1]}`);
+	}
+	// OMP goes on after any error worded like that, so a refusal is passed on as it is, even one in the middle of a reply.
+	const refusal = "API Error: Third-party apps now draw from your extra usage, not your plan limits.";
+	const refused = await collect([...cut, ...givesUp("unknown", refusal)]);
+	assert.equal(refused.result.stopReason, "error");
+	assert.ok(refused.result.errorMessage.startsWith(`${refusal}\n\nAnthropic does not serve this request from the Claude plan`), refused.result.errorMessage);
+	const status401 = await collect(givesUp("authentication_failed", "Failed to authenticate. API Error: 401 bad token", 401));
+	assert.equal(status401.result.errorMessage, "Failed to authenticate. API Error: 401 bad token", "a failure that the user has to solve is never relabeled");
 }
 console.log("ok   SDK block interleaving, replacement replies, and truncation preserve the stream contract");
+
+{
+	const event = (ev) => ({ type: "stream_event", event: ev });
+	const start = (id) => event({ type: "message_start", message: { id } });
+	const stop = event({ type: "message_stop" });
+	const toolBlock = (index, id, whole) => [
+		event({ type: "content_block_start", index, content_block: { type: "tool_use", id, name: "mcp__custom-tools__read", input: {} } }),
+		event({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: whole ? "{}" : '{"path":"/tmp/ha' } }),
+		...(whole ? [event({ type: "content_block_stop", index })] : []),
+	];
+	const options = { sessionId: "broken-reply", cwd: agentDir };
+	let received;
+	messages = async function* () {
+		// No message_delta before message_stop: the connection was lost, Claude didn't stop by itself.
+		yield* [start("msg_broken"), ...toolBlock(0, "whole", true), ...toolBlock(1, "half", false), stop];
+		// Claude Code has started the complete call by now, and goes on once it has the result.
+		received = await withToolClient(queries.at(-1).options.mcpServers["custom-tools"], (client) =>
+			client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(5000) }));
+		// What Claude Code says about the break usually comes before the result, but OMP can be faster.
+		yield { type: "assistant", message: { id: "msg_break", content: [{ type: "text", text: "API Error: Connection lost mid-response." }] }, error: "server_error" };
+		yield success("went on");
+	};
+	const cut = await registered.streamSimple(model, context, options).result();
+	assert.equal(cut.stopReason, "error");
+	assert.match(cut.errorMessage, /^Stream read error: the connection was lost/);
+	assert.deepEqual(cut.content.map(({ id }) => id), ["whole"]);
+	// OMP takes that error as a normal tool turn, runs the call and sends its result.
+	const before = queries.length;
+	const turn = { ...cut, stopReason: "toolUse", errorMessage: undefined, stopDetails: { type: "stream_interrupted_after_content", category: null, explanation: cut.errorMessage } };
+	const answer = await registered.streamSimple(model, {
+		...context, messages: [...context.messages, turn, toolResult("whole", "file contents")],
+	}, options).result();
+	assert.equal(answer.content[0]?.text, "went on", answer.errorMessage);
+	assert.equal(received.content[0].text, "file contents");
+	assert.equal(queries.length, before, "the result goes to the query that waits for it");
+
+	// With no complete call, Claude Code asks again by itself. OMP's streamSimple builds a copy of the
+	// reply from the events and runs the calls in that copy, so the cut call has to be gone there too.
+	messages = [start("msg_cut"), ...toolBlock(0, "half", false), stop,
+		start("msg_again"), ...toolBlock(0, "again", true), event({ type: "message_delta", delta: { stop_reason: "tool_use" } }), stop];
+	const apiKey = await registry.getApiKey(model);
+	const again = await streamSimple(model, context, { apiKey, sessionId: "broken-reply-again", cwd: agentDir }).result();
+	assert.equal(again.stopReason, "toolUse", again.errorMessage);
+	assert.deepEqual(again.content.map(({ id }) => id), ["again"]);
+
+	// On some errors, such as a rate limit, Claude Code gives the reply up without closing it, and ends the turn
+	// only after the call it has already started. OMP never got that call, so the turn would stay open for good.
+	messages = async function* () {
+		yield* [start("msg_limited"), ...toolBlock(0, "started", true)];
+		yield { type: "assistant", message: { id: "msg_limit", content: [{ type: "text", text: "API Error: Rate limited" }] }, error: "unknown" };
+		await new Promise((resolve) => setTimeout(resolve, 5000));
+	};
+	const limited = await registered.streamSimple(model, context, { ...options, sessionId: "broken-reply-limited" }).result();
+	assert.equal(limited.stopReason, "error");
+	assert.equal(limited.errorMessage, "API Error: Rate limited");
+	assert.deepEqual(limited.content, []);
+	await new Promise(setImmediate);
+
+	// A text that broke off gets a stop event as well. Only the assistant message that comes before it shows that a
+	// block was complete. Claude Code asks again without the cut text, so Claude writes it anew and only the new one stays.
+	const text = (index, id, value, complete = true) => [
+		event({ type: "content_block_start", index, content_block: { type: "text", text: "" } }),
+		event({ type: "content_block_delta", index, delta: { type: "text_delta", text: value } }),
+		...(complete ? [{ type: "assistant", message: { id, content: [{ type: "text", text: value }] } }] : []),
+		event({ type: "content_block_stop", index }),
+	];
+	const report = "The check is in src/auth.ts.";
+	for (const [first, expected] of [
+		[text(0, "msg_text", "The check is in src/a", false), [report]],
+		[[...text(0, "msg_text", "Part one is done."), ...text(1, "msg_text", "The check is in src/a", false)], ["Part one is done.", report]],
+	]) {
+		messages = [start("msg_text"), ...first, stop, start("msg_anew"), ...text(0, "msg_anew", report),
+			event({ type: "message_delta", delta: { stop_reason: "end_turn" } }), stop, success(report)];
+		const whole = await streamSimple(model, context, { apiKey, sessionId: "broken-text", cwd: agentDir }).result();
+		assert.deepEqual(whole.content.map((block) => block.text), expected, whole.errorMessage);
+	}
+}
+console.log("ok   a reply that breaks off keeps its complete parts and drops the one that was cut");
 
 {
 	const frame = event => ({ type: "stream_event", event });
@@ -506,6 +624,33 @@ console.log("ok   root intersections list both branches' required inputs and kee
 	assert.equal(answer.content[0]?.text, "second reply");
 }
 console.log("ok   an immediate successor retains its own MCP tool-result routing");
+{
+	// Claude Code turns a long result into a preview and cuts a long error, on top of OMP's own limits.
+	const image = { type: "image", data: btoa("fixture image"), mimeType: "image/png" };
+	for (const [text, isError, note] of [["r".repeat(50_900), false], ["short error", true], ["e".repeat(50_900), true, "This tool call failed."]]) {
+		const options = { sessionId: `result-${text.length}-${isError}`, cwd: agentDir };
+		let received;
+		messages = async function* () {
+			yield toolRequest("toolu_long");
+			const server = queries.at(-1).options.mcpServers["custom-tools"];
+			assert.equal(server.timeout, 100_000_000, "a user's own MCP_TOOL_TIMEOUT must not end a call");
+			await withToolClient(server, async (client) => {
+				const { tools: [listed] } = await client.listTools();
+				assert.equal(listed._meta["anthropic/maxResultSizeChars"], 500_000);
+				received = await client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(2000) });
+			});
+			yield success("result received");
+		};
+		const call = await registered.streamSimple(model, context, options).result();
+		const content = [{ type: "text", text }, image];
+		const continuation = { ...context, messages: [...context.messages, call, { ...toolResult("toolu_long"), content, isError }] };
+		const answer = await registered.streamSimple(model, continuation, options).result();
+		assert.equal(answer.content[0]?.text, "result received", answer.errorMessage);
+		assert.deepEqual(received.content, note ? [{ type: "text", text: note }, ...content] : content);
+		assert.equal(Boolean(received.isError), isError && !note);
+	}
+}
+console.log("ok   long results and errors reach Claude Code whole");
 {
 	const debug = readFileSync(debugPath, "utf8");
 	assert.match(debug, /provider: fresh query/);
@@ -1236,6 +1381,8 @@ console.log("ok   live effort updates keep saved and unsaved queries; model or m
 			assert.equal(queries.at(-1).options.model, cliModel, "the initiating session still chooses the SDK model");
 		}
 		assert.deepEqual(payloads, [{ requestedModel: model.id }, { requestedModel: model.id }]);
+		await run([success("next dispatch")], context, sessions[0].options);
+		assert.deepEqual(payloads.at(-1), { model: `${model.id}[1m]` });
 	} finally {
 		for (const { runner } of sessions) await runner.emit({ type: "session_shutdown" });
 		applyExtensionProviders(parent);
@@ -1575,6 +1722,36 @@ assert.deepEqual(queries.at(-1).options.tools, []);
 assert.equal(queries.at(-1).options.mcpServers, undefined);
 assert.ok(!queries.at(-1).options.systemPrompt.append?.includes("mcp__custom-tools__read"));
 console.log("ok   restricted defaults and explicit full calls cannot enable permission bypass; none has no resolver");
+{
+	const configPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
+	const original = readFileSync(configPath, "utf8");
+	const askClaude = () => {
+		messages = [success("delegated")];
+		return ask.execute("env", { prompt: "test", isolated: true }, undefined, undefined, askContext);
+	};
+	try {
+		writeFileSync(configPath, JSON.stringify({ ...JSON.parse(original), provider: { strictMcpConfig: false } }));
+		const withUserServers = providerFor(await bind());
+		for (const [kind, send, strict, notesOff, fallbackOff] of [
+			["conversation", () => run([success("turn")]), true, "1", "1"],
+			["conversation with the user's MCP servers", () => run([success("turn")], context, {}, withUserServers), false, undefined, "1"],
+			["one-shot call", () => run([success("summary")], summaryContext), true, undefined, undefined],
+			["AskClaude", askClaude, true, undefined, undefined],
+		]) {
+			const before = queries.length;
+			await send();
+			assert.equal(queries.length, before + 1, kind);
+			const { env, settings, strictMcpConfig } = queries.at(-1).options;
+			assert.equal(strictMcpConfig, strict, kind);
+			assert.equal(env.CLAUDE_CODE_DISABLE_ATTACHMENTS, notesOff, kind);
+			assert.equal(env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK, fallbackOff, kind);
+			assert.equal(settings.env.CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS, "0", `${kind}: holds against the user's settings file`);
+		}
+	} finally {
+		writeFileSync(configPath, original);
+	}
+}
+console.log("ok   Claude Code's own notes and resent replies are off in OMP conversations only, and notes stay with the user's MCP servers");
 
 {
 	const bindings = [];
@@ -1600,13 +1777,15 @@ console.log("ok   restricted defaults and explicit full calls cannot enable perm
 	assert.equal(queries.length, count);
 }
 // When OMP cannot supply a session-local catalog, delegation must not offer
-// instruction reads or tell Claude it can use them. Other prompt sections survive.
+// instruction reads or tell Claude it can use them. A calling subagent's own
+// instructions stay with that subagent. Other prompt sections survive.
 for (const isolated of [false, true]) {
 	const delegationContext = {
 		...askContext,
 		getSystemPrompt: () => [
 			"You are omp's trusted coding assistant.\n\n⁂ Runtime\n# Skills & Rules\n- audit: session instruction fixture",
 			"<project-context>session project fixture</project-context>",
+			"⁂ Role\nsubagent instruction fixture",
 		],
 		sessionManager: { ...askContext.sessionManager, getBranch: () => [] },
 	};
@@ -1617,7 +1796,7 @@ for (const isolated of [false, true]) {
 	const options = queries.at(-1).options;
 	assert.equal(options.mcpServers, undefined);
 	assert.ok(!options.allowedTools.includes("mcp__custom-tools__read"));
-	assert.doesNotMatch(options.systemPrompt.append, /skill:\/\/|rule:\/\/|session instruction fixture/);
+	assert.doesNotMatch(options.systemPrompt.append, /skill:\/\/|rule:\/\/|session instruction fixture|subagent instruction fixture/);
 	assert.match(options.systemPrompt.append, /session project fixture/);
 }
 console.log("ok   AskClaude omits unscoped instruction reads in shared and isolated delegations");
@@ -1834,7 +2013,8 @@ console.log("ok   shared mirrors contain only real results as OMP journals an un
 		return { qc, seen };
 	};
 	const result = { toolCallId: "tool-1", content: [{ type: "text", text: "file body" }] };
-	const steer = [{ type: "text", text: "also check the tests" }];
+	const text = (text) => [{ type: "text", text }];
+	const steer = [{ fromUser: true, blocks: text("also check the tests") }];
 
 	const { qc, seen } = holding(150);
 	const before = Date.now();
@@ -1845,9 +2025,25 @@ console.log("ok   shared mirrors contain only real results as OMP journals an un
 
 	const deferred = holding(0);
 	deferred.qc.promptStream = null;
-	const withImage = [...steer, { type: "image", source: { type: "base64", media_type: "image/png", data: btoa("picture") } }];
-	await __test.deliverToolResults(deferred.qc, [result], withImage);
+	const withImage = [...text("also check the tests"), { type: "image", source: { type: "base64", media_type: "image/png", data: btoa("picture") } }];
+	await __test.deliverToolResults(deferred.qc, [result], [{ fromUser: true, blocks: withImage }]);
 	assert.deepEqual(deferred.qc.deferredUserMessages, [withImage]);
+
+	// Whatever a closed input no longer takes is replayed as one prompt, and nothing waits for Claude Code to read it.
+	const authors = [...steer, { fromUser: false, blocks: text("Alpha is done") }, { fromUser: true, blocks: withImage }];
+	for (const accepted of [0, 1, 2]) {
+		const failing = holding(0);
+		const written = [];
+		failing.qc.promptStream = { push: async (message) => {
+			if (written.length === accepted) throw new Error("prompt stream closed");
+			written.push(message);
+		} };
+		await __test.deliverToolResults(failing.qc, [result], authors);
+		assert.deepEqual(written.map(({ message }) => message.content), authors.slice(0, accepted).map(({ blocks }) => blocks));
+		assert.deepEqual(failing.qc.deferredUserMessages, [authors.slice(accepted).flatMap(({ blocks }) => blocks)]);
+		assert.deepEqual([...failing.qc.pendingSteerUuids, ...failing.qc.unreadAgentUuids], written.map(({ uuid }) => uuid));
+		assert.equal(failing.seen.length, 1, "the tool result is released all the same");
+	}
 
 	for (const [label, endQuery] of [["aborted", (c) => { c.aborted = true; }], ["replaced", (c) => { c.activeQuery = {}; }]]) {
 		const ended = holding(80);
@@ -1857,7 +2053,7 @@ console.log("ok   shared mirrors contain only real results as OMP journals an un
 		assert.deepEqual(ended.seen, [], `a query ${label} during the hold receives neither steer nor result`);
 	}
 }
-console.log("ok   tool results wait for a large cache write to be readable; an ended query receives nothing");
+console.log("ok   tool results wait for a large cache write to be readable; an ended query receives nothing, a closed input loses nothing");
 
 // A /btw side conversation resumes its own mirror on follow-ups, keeping what Claude
 // Code wrote there, until the main conversation it carries changes. One-off side
@@ -1898,6 +2094,325 @@ console.log("ok   tool results wait for a large cache write to be readable; an e
 	assert.equal(existsSync(sessionPath(oneOffMirror, cwd)), false, "a one-off side request drops its mirror");
 }
 console.log("ok   /btw follow-ups resume their mirror until the main conversation changes; one-off side requests drop theirs");
+
+// A side question starts from the SDK's copy of the conversation it is about, through the latest request that got a
+// reply. After a turn that ended early, the conversation itself goes on from there. Here the test writes the transcript
+// that Claude Code would.
+{
+	const { statSync } = await import("node:fs");
+	const { markSideRequestStart } = await import("@oh-my-pi/pi-ai/utils/block-symbols");
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const cwd = process.env.PI_CODING_AGENT_DIR;
+	const main = { sessionId: "omp-copied", cwd };
+	const user = (text) => ({ role: "user", content: [{ type: "text", text }], timestamp: 1 });
+	const reminder = () => { const note = { ...user("reminder"), role: "developer" }; markSideRequestStart(note); return note; };
+	const folder = dirname(sessionPath("any", cwd));
+	const file = ({ sessionId } = main) => sessionPath(__test.getSharedSession(sessionId).sessionId, cwd);
+
+	const entriesOf = (path) => readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse).filter((entry) => entry.message || entry.attachment);
+	const textOf = (content) => typeof content === "string" ? content : content.map((block) => block.text ?? block.thinking ?? block.name?.replace("mcp__custom-tools__", "") ?? textOf(block.content)).join(" + ");
+	/** Every entry's text, or the kind of note that Claude Code added by itself. */
+	const said = (path) => entriesOf(path).map((entry) => entry.attachment?.type ?? textOf(entry.message.content));
+	const text = (words) => ({ type: "text", text: words });
+	const thought = (words) => ({ type: "thinking", thinking: words, signature: `signed: ${words}` });
+	/** How a block starts, and its deltas. */
+	const frames = {
+		text: (block) => [text(""), { type: "text_delta", text: block.text }],
+		thinking: ({ thinking, signature }) => [{ type: "thinking", thinking: "" }, { type: "thinking_delta", thinking }, { type: "signature_delta", signature }],
+		tool_use: (block) => [{ ...block, input: {} }, { type: "input_json_delta", partial_json: "{}" }],
+	};
+	const claudeCode = () => {
+		const { sessionId = queries.at(-1).options.resume } = queries.at(-1).options;
+		const path = sessionPath(sessionId, cwd);
+		const write = (type, rest) => {
+			const uuid = crypto.randomUUID();
+			const parentUuid = existsSync(path) ? entriesOf(path).at(-1).uuid : null;
+			appendFileSync(path, `${JSON.stringify({ type, uuid, parentUuid, sessionId, isSidechain: false, cwd, version: "2.1.357", timestamp: new Date().toISOString(), ...rest })}\n`);
+			return uuid;
+		};
+		return {
+			/** A request that ends with this message and a note of Claude Code's own. */
+			*asks(message) {
+				const uuid = write("user", { message: { role: "user", content: message } });
+				write("attachment", { attachment: { type: "note" } });
+				yield { type: "user", uuid, message: { role: "user", content: message } };
+			},
+			/** Such a request, and the reply to it. */
+			*answers(message, ...reply) {
+				yield* this.asks(message);
+				yield* this.replies(reply);
+			},
+			/** A turn that starts with messages from the bridge. Claude Code only echoes those that the user wrote. */
+			*answersWaiting(messages, ...reply) {
+				for (const message of messages) {
+					write("user", { uuid: message.uuid, message: message.message });
+					if (!message.isSynthetic) yield { ...message, isReplay: true };
+				}
+				yield* this.replies(reply, messages.map(({ uuid }) => uuid));
+			},
+			*replies(reply, user_message_uuids) {
+				const id = `msg_${crypto.randomUUID()}`;
+				for (const event of [
+					{ type: "message_start", message: { id } },
+					...reply.flatMap((block, index) => {
+						const [content_block, ...deltas] = frames[block.type](block);
+						return [{ type: "content_block_start", index, content_block }, ...deltas.map((delta) => ({ type: "content_block_delta", index, delta })), { type: "content_block_stop", index }];
+					}),
+					{ type: "message_delta", delta: { stop_reason: reply.at(-1).type === "tool_use" ? "tool_use" : "end_turn" } },
+					{ type: "message_stop" },
+				]) yield { type: "stream_event", event, ...(event.type === "message_start" && { user_message_uuids }) };
+				write("assistant", { message: { role: "assistant", id, model: model.id, content: reply } });
+			},
+		};
+	};
+	const readCall = (id) => ({ type: "tool_use", id, name: "mcp__custom-tools__read", input: {} });
+	/** Waits for OMP's result of a call, as Claude Code does. */
+	const result = async (id) => {
+		const { content } = await withToolClient(queries.at(-1).options.mcpServers["custom-tools"], (client) =>
+			client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(5000) }));
+		return [{ type: "tool_result", tool_use_id: id, content }];
+	};
+	const send = (history, options = main) => registered.streamSimple(model, { ...context, messages: history }, options).result();
+	/** Resolves with the answer and, if anything was sent, the SDK's options, what the resumed session said and its last entry. */
+	const answered = async (history, options, batch = [assistant("A"), success("A")]) => {
+		const before = queries.length;
+		let session, end;
+		const answer = await run(async function* () {
+			const { resume } = queries.at(-1).options;
+			if (resume) {
+				const path = sessionPath(resume, cwd);
+				session = said(path);
+				end = entriesOf(path).at(-1).uuid;
+			}
+			yield* batch;
+		}, { ...context, messages: history }, options);
+		return { answer, session, end, options: queries[before]?.options };
+	};
+	/** Asks a question about `history`. */
+	const ask = (name, history, { of = main, question = [reminder(), user("Q")], batch, ...opts } = {}) =>
+		answered([...history, ...question], { ...of, sessionId: `${of.sessionId}:side:${name}`, parentSessionId: of.sessionId, ...opts }, batch);
+
+	const prompt = [user("main question")];
+	const call = await run(async function* () {
+		const claude = claudeCode();
+		yield* claude.answers([text("main question")], readCall("toolu_copied"));
+		yield* claude.answers(await result("toolu_copied"), text("main answer"));
+		yield success("main answer");
+	}, { ...context, messages: prompt }, main);
+	assert.equal(call.stopReason, "toolUse", call.errorMessage);
+	const mainQuery = queries.at(-1);
+	const running = [...prompt, call];
+	const before = { files: readdirSync(folder).sort(), size: statSync(file()).size };
+
+	const oneOff = await ask("one-off", running);
+	assert.equal(oneOff.answer.content[0].text, "A", oneOff.answer.errorMessage);
+	assert.deepEqual(oneOff.session, ["main question", "note", "read", "No result provided"], "Claude Code's own entries, then the call that still runs");
+	assert.equal(oneOff.options.resumeSessionAt, oneOff.end, "without it, Claude Code would answer results that end a session by itself");
+	assert.equal(oneOff.options.forkSession, undefined);
+	const silent = await ask("silent", prompt);
+	assert.deepEqual(silent.session, ["main question", "note"], "nothing of the reply was shown yet");
+	assert.equal(silent.options.resumeSessionAt, silent.end, "so would it a prompt");
+	assert.deepEqual({ files: readdirSync(folder).sort(), size: statSync(file()).size }, before, "the copy is gone, and the conversation's own session untouched");
+	assert.equal(mainQuery.closed, false);
+
+	const btw = "conversation:btw:copied:0";
+	const question = [reminder(), user("Q1")];
+	const { options: { resume: copied } } = await ask(btw, running, { question });
+	question.push({ ...priorAnswer, content: [text("A")] }, user("Q2"));
+	const followUp = await ask(btw, running, { question });
+	assert.equal(followUp.options.resume, copied, "a follow-up goes on in its own session");
+	assert.equal(followUp.options.resumeSessionAt, undefined);
+
+	const read = [...running, toolResult("toolu_copied", "file text")];
+	const answer = await send(read);
+	await new Promise(setImmediate);
+	assert.equal(answer.content[0].text, "main answer", answer.errorMessage);
+	const done = [...read, answer];
+	const later = await ask(btw, done, { question });
+	assert.deepEqual(later.session, ["main question", "note", "read", "file text", "note", "main answer", "reminder", "Q1", "A"], "a new copy once the conversation has moved on");
+	assert.equal(later.options.resumeSessionAt, undefined, "a session that ends with a reply is resumed as it is");
+	assert.equal(existsSync(sessionPath(copied, cwd)), false, "it replaces the old one");
+
+	const converted = ["main question", "read", "file text", "main answer"];
+	assert.deepEqual((await ask("no-tools", done, { toolChoice: "none" })).session, converted, "without tools nothing can be read from the cache");
+	assert.deepEqual((await ask("edited", [user("edited question"), ...done.slice(1)])).session, ["edited question", ...converted.slice(1)], "OMP changed what was sent");
+
+	const transcript = readFileSync(file(), "utf8");
+	writeFileSync(file(), "");
+	setTimeout(() => writeFileSync(file(), transcript), 120);
+	assert.equal((await ask("late", done)).session[1], "note", "Claude Code writes its entries a moment after it reports them");
+	writeFileSync(file(), "");
+	assert.deepEqual((await ask("missing", done)).session, converted, "a question doesn't wait for them forever");
+	writeFileSync(file(), transcript);
+
+	const { request } = __test.getSharedSession(main.sessionId);
+	request.readableAt = Date.now() + 150;
+	assert.equal((await ask("held", done)).session[1], "note");
+	assert.ok(Date.now() >= request.readableAt, "a question waits until a large cache write can be read");
+	request.readableAt = Date.now() + 60_000;
+	let kept = readdirSync(folder).sort();
+	const controller = new AbortController();
+	setTimeout(() => controller.abort(), 50);
+	const cancelled = await ask("cancelled", done, { signal: controller.signal });
+	assert.equal(cancelled.answer.stopReason, "aborted", "a waiting question can be cancelled");
+	assert.equal(cancelled.options, undefined);
+	assert.deepEqual(readdirSync(folder).sort(), kept, "a cancelled question leaves no copy");
+	request.readableAt = 0;
+	const charged = await ask("charged", done, { batch: [overage, success("never")] });
+	assert.match(charged.answer.errorMessage, /Extra Usage/);
+	assert.deepEqual(readdirSync(folder).sort(), kept, "nor does one that stops for Extra Usage");
+
+	const stopped = (id) => ({ ...toolResult(id, "stopped"), isError: true });
+	// A message comes in during a call. Claude Code hasn't taken it in when the reply to the result starts, or takes no more input.
+	for (const [name, missed] of [["typed", (input) => input.next().then(() => input.next())], ["put off", (input) => input.return()]]) {
+		const options = { sessionId: `omp-${name}`, cwd };
+		messages = async function* (closed, input) {
+			const claude = claudeCode();
+			yield* claude.answers([text("question")], thought("plan"), readCall("toolu_missed"));
+			void missed(input).catch(() => {});
+			yield* claude.answers(await result("toolu_missed"), thought("new plan"), readCall("toolu_after"));
+			await closed;
+		};
+		const start = [user("question")];
+		const sent = [...start, await send(start, options), toolResult("toolu_missed", "text"), user("typed meanwhile")];
+		const stop = new AbortController();
+		// OMP keeps a copy of its own of every reply.
+		const unread = [...sent, structuredClone(await send(sent, { ...options, signal: stop.signal }))];
+		const known = ["question", "note", "plan + read", "text", "typed meanwhile", "read"];
+		assert.deepEqual((await ask("missed", unread, { of: options })).session, [...known, "No result provided"],
+			`${name}: the question has it nevertheless, but not the thinking that was signed over other messages`);
+		stop.abort();
+		await new Promise(setImmediate);
+		const over = [...unread, stopped("toolu_after"), user("go on")];
+		let early;
+		const goOn = await answered(over, options, (async function* () {
+			early = await ask("early", over, { of: options });
+			yield* [assistant("A"), success("A")];
+		})());
+		assert.deepEqual(goOn.session, [...known, "stopped"], `${name}: so does the conversation, once the turn is stopped`);
+		assert.deepEqual(early.session, goOn.session, `${name}: and a question that comes before the next reply`);
+	}
+	// A hook of the user's ends the turn after a call. What came in meanwhile starts the next turn, and some of it can keep waiting.
+	for (const [name, read, expected] of [
+		["all of it", 3, ["question", "note", "read", "text", "note", "report", "typed meanwhile", "last report", "answer"]],
+		["the first two", 2, ["question", "note", "read", "text", "report", "typed meanwhile", "last report", "answer"]],
+	]) {
+		const options = { sessionId: `omp-hook: ${name}`, cwd };
+		messages = async function* (_closed, input) {
+			const claude = claudeCode();
+			yield* claude.answers([text("question")], readCall("toolu_ended_by_hook"));
+			const waiting = [];
+			void (async () => { while (waiting.length < 3) waiting.push((await input.next()).value); await input.next(); })().catch(() => {});
+			yield* claude.asks(await result("toolu_ended_by_hook"));
+			yield { ...success(""), queued_turn_count: 1 };
+			yield* claude.answersWaiting(waiting.slice(0, read), text("answer"));
+			yield success("answer");
+		};
+		const start = [user("question")];
+		const agent = (words) => ({ ...user(words), role: "developer" });
+		const sent = [...start, await send(start, options), toolResult("toolu_ended_by_hook", "text"), agent("report"), user("typed meanwhile"), agent("last report")];
+		const done = [...sent, await send(sent, options)];
+		await new Promise(setImmediate);
+		assert.equal(done.at(-1).content[0].text, "answer", done.at(-1).errorMessage);
+		assert.deepEqual((await ask("after", done, { of: options })).session, expected, `the next turn reads ${name}`);
+	}
+
+	// A hook of the user's can refuse a request once OMP's session is known.
+	const { runner, options: bound } = await hostBinding(await bind(), SessionManager.create(cwd, join(agentDir, "journal-copied")));
+	const reply = await run(async function* () {
+		yield* claudeCode().answers([text("main question")], text("main answer"));
+		yield success("main answer");
+	}, { ...context, messages: prompt }, bound);
+	kept = readdirSync(folder).sort();
+	const refused = await ask("refused", [...prompt, reply], { of: bound, onPayload: async () => { throw new Error("refused by a hook"); } });
+	assert.equal(refused.answer.errorMessage, "refused by a hook");
+	assert.equal(refused.options, undefined);
+	assert.deepEqual(readdirSync(folder).sort(), kept, "a refused question leaves no copy");
+	await new Promise((sent) => {
+		void ask("closing", [...prompt, reply], { of: bound, batch: (async function* () { sent(); await new Promise((settle) => { setTimeout(settle, 100); }); })() });
+	});
+	assert.equal(readdirSync(folder).length, kept.length + 1);
+	await runner.emit({ type: "session_shutdown" });
+	assert.deepEqual(readdirSync(folder).sort(), kept, "nor does one that OMP is closed on: the process can end before Claude Code does");
+	console.log("ok   side questions start from a copy of the conversation's latest request, and leave nothing behind");
+
+	const firstCall = function* (claude) { yield* claude.answers([text("go")], thought("plan"), readCall("toolu_ended")); };
+	/** What comes until the reply shows its first words. */
+	const half = function* (reply) {
+		for (const message of reply) {
+			yield message;
+			if (message.event?.type === "content_block_delta") return;
+		}
+	};
+	/** The request that OMP can have sent again to keep it in the cache, if any. */
+	const refreshed = async (history, options) => {
+		const before = queries.length;
+		const refresh = await run(warmReply, { ...context, messages: history }, { ...options, maxTokens: 1, cacheReplay: true });
+		if (queries.length === before) return void assert.match(refresh.errorMessage, /no request was sent/);
+		assert.equal(refresh.stopReason, "stop", refresh.errorMessage);
+		const { resume, resumeSessionAt } = queries.at(-1).options;
+		const path = sessionPath(resume, cwd);
+		return said(path).slice(0, entriesOf(path).findIndex(({ uuid }) => uuid === resumeSessionAt) + 1);
+	};
+	const { runner: host, options: hosted } = await hostBinding(await bind(), SessionManager.create(cwd, join(agentDir, "journal-ended")));
+	const go = ["go", "note"];
+	for (const [name, turn, request, expected] of [
+		["Esc before the reply", async function* (claude, stop) { yield* claude.asks([text("go")]); yield* stop(); }],
+		["Esc while Claude thinks", async function* (claude, stop) { yield* half(claude.answers([text("go")], thought("plan"))); yield* stop(); }, go],
+		["Esc during a tool", async function* (claude, stop) { yield* firstCall(claude); yield* stop(); }, go, [...go, "plan + read", "stopped"]],
+		["Esc during a tool, with Claude Code's own words in the middle of the reply", async function* (claude, stop) {
+			yield* claude.answers([text("go")], thought("plan"), text("first part"));
+			yield* claude.answers([text("Output token limit hit. Resume directly.")], thought("new plan"), readCall("toolu_ended"));
+			yield* stop();
+		}, go, [...go, "plan + first part + read", "stopped"]],
+		["Esc during the reply to its result", async function* (claude, stop) {
+			yield* firstCall(claude);
+			yield* half(claude.answers(await result("toolu_ended"), text("half a rep")));
+			yield* stop();
+		}, [...go, "plan + read", "file text", "note"], [...go, "plan + read", "file text", "note", "half a rep"]],
+		["an error instead of that reply", async function* (claude) {
+			yield* firstCall(claude);
+			yield* claude.asks(await result("toolu_ended"));
+			yield { type: "result", subtype: "error_during_execution", is_error: true, errors: ["the service refused"] };
+		}, undefined, [...go, "plan + read", "file text"]],
+	]) {
+		for (const earlier of [[], ["earlier", "note", "earlier answer"]]) {
+			const label = `${name}, in ${earlier.length ? "a later" : "the first"} turn`;
+			const options = { ...hosted, sessionId: `omp-ended: ${label}` };
+			const history = [user("go")];
+			if (earlier.length) {
+				const { answer } = await answered([user("earlier")], options, (async function* () {
+					yield* claudeCode().answers([text("earlier")], text("earlier answer"));
+					yield success("earlier answer");
+				})());
+				history.unshift(user("earlier"), answer);
+			}
+			const controller = new AbortController();
+			messages = async function* (closed) {
+				yield* turn(claudeCode(), async function* () { controller.abort(); await closed; });
+			};
+			let sent;
+			for (let ended = false; !ended;) {
+				sent = [...history];
+				const reply = structuredClone(await send(sent, { ...options, signal: controller.signal }));
+				await new Promise(setImmediate);
+				history.push(reply);
+				ended = controller.signal.aborted || reply.stopReason !== "toolUse";
+				if (reply.stopReason === "toolUse") history.push(ended ? stopped("toolu_ended") : toolResult("toolu_ended", "file text"));
+			}
+			const { resume, sessionId = resume } = queries.at(-1).options;
+			const old = sessionPath(sessionId, cwd);
+			assert.deepEqual(await refreshed(sent, options), request && [...earlier, ...request], `refresh after ${label}`);
+			const next = await answered([...history, user("go on")], options);
+			assert.equal(next.answer.content[0].text, "A", next.answer.errorMessage);
+			assert.deepEqual(next.session, expected ? [...earlier, ...expected] : earlier.length ? earlier : undefined, label);
+			assert.equal(next.options.resumeSessionAt, expected && !expected.at(-1).startsWith("half") ? next.end : undefined, label);
+			if (controller.signal.aborted) assert.equal(existsSync(old), false, "a stopped Claude Code can still write to its own file");
+		}
+	}
+	await host.emit({ type: "session_shutdown" });
+}
+console.log("ok   after a turn that ended early, the conversation goes on from its latest request that got a reply, and OMP can keep that in the cache");
 
 // OMP's Auto-Learn capture runs on a copy of the main conversation under a new
 // session ID, with the main session as its promptCacheKey. It forks the main
@@ -1956,59 +2471,94 @@ console.log("ok   Auto-Learn captures fork the main mirror when their history ma
 	assert.equal(existsSync(sideFile), false, "continued side mirrors are removed");
 }
 console.log("ok   session switches drop side mirrors and retain ordinary mirrors");
-const warmUsage = { type: "stream_event", event: { type: "message_start", message: { usage: {
-	input_tokens: 2, cache_read_input_tokens: 5000, cache_creation_input_tokens: 0, output_tokens: 1,
-} } } };
-const warmThinking = { type: "stream_event", event: {
-	type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" },
-} };
+/** Saves what Claude Code would have: the request, up to the entry `end`, and the start of the reply to it. */
+async function saveTranscript({ options: { cwd, resume, sessionId = resume } }, end = "asked", call = "toolu_open") {
+	const { sessionPath } = await import("../src/session-extend.ts");
+	const path = sessionPath(sessionId, cwd);
+	mkdirSync(dirname(path), { recursive: true });
+	appendFileSync(path, [
+		{ type: "user", uuid: end, message: { role: "user", content: "test" } },
+		{ type: "assistant", uuid: `${end}-reply`, parentUuid: end, message: { role: "assistant", id: `msg_${end}`, content: [{ type: "tool_use", id: call, name: "read", input: {} }] } },
+	].map((entry) => `${JSON.stringify(entry)}\n`).join(""));
+}
 {
 	const cwd = process.env.PI_CODING_AGENT_DIR;
 	const binding = await bind();
 	const { runner, options } = await hostBinding(binding, SessionManager.create(cwd, join(agentDir, "journal-warming")));
 	const warm = { ...options, maxTokens: 1 };
-	const replay = (batch, opts = warm) => run(batch, context, opts);
+	let current = model;
+	const replay = async (batch, opts = warm) => {
+		messages = batch;
+		const result = await registered.streamSimple(current, context, opts).result();
+		await new Promise(setImmediate);
+		return result;
+	};
 	const previous = process.env.OCB_WARM_FIXTURE;
 	try {
-		process.env.OCB_WARM_FIXTURE = "turn";
-		await replay([success("ready")], { ...options, reasoning: "low", maxTokens: 256 });
-		const turn = queries.at(-1);
-		const before = queries.length;
-		assert.equal((await replay([], { ...warm, signal: AbortSignal.abort() })).stopReason, "aborted");
-		assert.equal(queries.length, before, "pre-abort must not spawn a warm query");
-
-		process.env.OCB_WARM_FIXTURE = "refresh";
 		const updatedUsage = { type: "stream_event", event: { type: "message_delta", usage: { output_tokens: 3 } } };
 		const textDelta = { type: "stream_event", event: {
 			type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "never publish" },
 		} };
-		for (const [cutoff, preceding, output] of [[hiddenThinking, [], 1], [warmThinking, [], 1], [textDelta, [updatedUsage], 3]]) {
-			const refreshed = await replay(async function* () {
-				yield warmUsage;
-				yield* preceding;
-				yield cutoff;
-				throw new Error("the bridge pulled again after generation started");
-			});
-			assert.equal(refreshed.stopReason, "stop", refreshed.errorMessage);
-			assert.deepEqual([refreshed.usage.cacheRead, refreshed.usage.cacheWrite, refreshed.usage.output], [5000, 0, output]);
-			assert.deepEqual(refreshed.content, [], "generation is never exposed to OMP");
-			const child = queries.at(-1);
-			assert.equal(child.closed, true);
-			assert.equal(child.options.resume, turn.options.sessionId);
-			assert.equal(child.options.forkSession, true);
-			assert.equal(child.options.persistSession, false);
-			assert.equal(child.options.sessionId, undefined);
-			assert.equal(child.options.env.OCB_WARM_FIXTURE, "refresh");
-			assert.equal(child.options.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, "256");
-			for (const key of ["systemPrompt", "settings", "effort", "thinking", "tools", "allowedTools"]) {
-				assert.deepEqual(child.options[key], turn.options[key], key);
+		const stop = warmReply.at(-1);
+		// Opus 4.5 thinks on a budget, which follows from the output limit. With another limit the request
+		// would miss the cache, so its reply is cut off. The others get to write one token.
+		for (const [id, limit, replies] of [
+			["claude-opus-4-5", "256", [[hiddenThinking], [warmThinking], [updatedUsage, textDelta]]],
+			["claude-haiku-5-5", "1", [[hiddenThinking, warmThinking, assistant("not an error"), textDelta, updatedUsage, stop], [stop]]],
+		]) {
+			current = registry.find("claude-bridge", id);
+			process.env.OCB_WARM_FIXTURE = "turn";
+			await replay([asked(), assistant("ready"), success("ready")], { ...options, reasoning: "low", maxTokens: 256 });
+			const turn = queries.at(-1);
+			await saveTranscript(turn);
+			const before = queries.length;
+			assert.equal((await replay([], { ...warm, signal: AbortSignal.abort() })).stopReason, "aborted");
+			assert.equal(queries.length, before, "pre-abort must not spawn a warm query");
+
+			process.env.OCB_WARM_FIXTURE = "refresh";
+			for (const reply of replies) {
+				const refreshed = await replay(async function* () {
+					yield warmUsage;
+					yield* reply;
+					throw new Error("the bridge pulled again after the cutoff");
+				});
+				assert.equal(refreshed.stopReason, "stop", refreshed.errorMessage);
+				assert.deepEqual([refreshed.usage.cacheRead, refreshed.usage.cacheWrite, refreshed.usage.output], [5000, 0, reply.includes(updatedUsage) ? 3 : 1]);
+				assert.deepEqual(refreshed.content, [], "generation is never exposed to OMP");
+				const child = queries.at(-1);
+				assert.equal(child.closed, true);
+				assert.deepEqual(child.input, [], "nothing is added to the conversation");
+				assert.equal(child.options.resume, turn.options.sessionId);
+				assert.equal(child.options.resumeSessionAt, "asked", "the fork ends with the last request, not with the reply to it");
+				assert.equal(child.options.forkSession, true);
+				assert.equal(child.options.persistSession, false);
+				assert.equal(child.options.sessionId, undefined);
+				assert.equal(child.options.env.OCB_WARM_FIXTURE, "refresh");
+				assert.equal(child.options.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, limit);
+				assert.equal(child.options.settings.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, limit);
+				assert.equal(child.options.maxBudgetUsd > 0, limit === "1", "Claude Code would ask for the rest of a reply that reached the limit");
+				assert.equal(child.options.settings.env.CLAUDE_CODE_MAX_RETRIES, "0");
+				const { CLAUDE_CODE_MAX_RETRIES: retries, ...env } = child.options.env;
+				assert.equal(retries, "0", "OMP sends a refresh once, too");
+				assert.deepEqual({ ...env, OCB_WARM_FIXTURE: "turn", CLAUDE_CODE_MAX_OUTPUT_TOKENS: "256" }, turn.options.env, "otherwise the turn's own environment");
+				assert.deepEqual({ ...child.options.settings, env: turn.options.settings.env }, turn.options.settings);
+				for (const key of ["systemPrompt", "effort", "thinking", "tools", "allowedTools"]) {
+					assert.deepEqual(child.options[key], turn.options[key], key);
+				}
+				assert.deepEqual(Object.keys(child.options.mcpServers), Object.keys(turn.options.mcpServers));
+				assert.equal(child.options.model, turn.options.model);
+				assert.equal(child.options.strictMcpConfig, true);
 			}
-			assert.deepEqual(Object.keys(child.options.mcpServers), Object.keys(turn.options.mcpServers));
-			assert.equal(child.options.model, turn.options.model);
-			assert.equal(child.options.strictMcpConfig, true);
 		}
 		const ledger = readFileSync(join(cwd, "claude-bridge", "usage-ledger.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
-		assert.deepEqual(ledger.filter(row => row.kind === "warm").slice(-2).map(row => [row.cacheRead, row.cacheWrite, row.output]), [[5000, 0, 1], [5000, 0, 3]]);
+		assert.deepEqual(ledger.filter(row => row.kind === "warm").slice(-2).map(row => [row.cacheRead, row.cacheWrite, row.output]), [[5000, 0, 3], [5000, 0, 1]]);
+
+		// A message that waits when a turn ends starts the next one. Claude Code needn't echo it, but the reply names it.
+		await replay([asked(), assistant("one "), { ...success("one "), queued_turn_count: 1 }, { ...assistant("two"), user_message_uuids: ["waited"] }, success("two")], options);
+		await saveTranscript(queries.at(-1));
+		await saveTranscript(queries.at(-1), "waited");
+		assert.equal((await replay(warmReply)).stopReason, "stop");
+		assert.equal(queries.at(-1).options.resumeSessionAt, "waited");
 
 		const early = await replay([warmUsage, overage, warmThinking, success("never read")]);
 		assert.match(early.errorMessage, /Extra Usage/);
@@ -2026,7 +2576,66 @@ const warmThinking = { type: "stream_event", event: {
 		await runner.emit({ type: "session_shutdown" });
 	}
 }
-console.log("ok   warm fork closes on thinking start or first delta, records usage, and stops on pre-cut-off Extra Usage");
+console.log("ok   a refresh repeats the last request for one token of reply, records usage, and stops on pre-cut-off Extra Usage");
+{
+	const configPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
+	const originalConfig = readFileSync(configPath, "utf8");
+	const refusal = "Third-party apps now draw from your extra usage, not your plan limits.";
+	try {
+		for (const [status, text, after, provider = {}] of [
+			[529, "Overloaded", "sent"],
+			[429, "You've hit your session limit · resets 4am", "sent"],
+			[400, refusal, "refused"],
+			[400, "max_tokens: Extra inputs are not permitted", "refused"],
+			[null, refusal, "refused"],
+			[null, refusal, "sent", { allowExtraUsage: true, strictMcpConfig: false }],
+		]) {
+			writeFileSync(configPath, JSON.stringify({ ...JSON.parse(originalConfig), provider: { claudeHooks: true, ...provider } }));
+			const binding = await bind();
+			const own = providerFor(binding);
+			const { runner, options } = await hostBinding(binding, SessionManager.create(agentDir, join(agentDir, "journal-warm-refused")));
+			const notices = [];
+			await startBinding(binding, Object.create(runner.createContext(), { ui: { value: { notify: (notice) => notices.push(notice) } } }));
+			const refresh = (reply) => run(reply, context, { ...options, maxTokens: 1 }, own);
+			const turn = async () => {
+				assert.equal((await run([asked(), assistant("answered"), success("answered")], context, { ...options, reasoning: "low" }, own)).stopReason, "stop");
+				await saveTranscript(queries.at(-1));
+				return queries.at(-1);
+			};
+			assert.equal((await turn()).options.settings.disableAllHooks, undefined);
+			const failure = await refresh([{ ...assistant(`API Error: ${text}`), error: "unknown" },
+				{ ...success(`API Error: ${text}`), is_error: true, api_error_status: status, terminal_reason: "api_error" }]);
+			assert.equal(failure.stopReason, "error");
+			assert.ok(failure.errorMessage.includes(text), failure.errorMessage);
+			const { settings, maxBudgetUsd } = queries.at(-1).options;
+			assert.equal(settings.disableAllHooks, true, "the user's hooks don't run again for a refresh");
+			assert.equal(maxBudgetUsd > 0, provider.strictMcpConfig !== false, "with its notes on, Claude Code would tell Claude about the spending limit");
+			assert.equal(notices.filter((notice) => notice.includes(text)).length, after === "refused" ? 1 : 0, notices.join());
+
+			await turn();
+			const sent = queries.length;
+			assert.equal((await refresh(warmReply)).stopReason, after === "refused" ? "error" : "stop", text);
+			assert.equal(queries.length, after === "refused" ? sent : sent + 1, `${status} ${text}`);
+			await runner.emit({ type: "session_shutdown" });
+		}
+	} finally {
+		writeFileSync(configPath, originalConfig);
+	}
+}
+console.log("ok   a failed refresh is sent once, and a refused one is reported and ends the refreshes of its session");
+{
+	const configPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
+	const originalConfig = readFileSync(configPath, "utf8");
+	try {
+		for (const [promptCacheTtl, lifetimes] of [[undefined, { short: 300, long: 300 }], ["1h", { short: 3600, long: 3600 }], ["default", { short: 300, long: 3600 }]]) {
+			writeFileSync(configPath, JSON.stringify({ ...JSON.parse(originalConfig), provider: { promptCacheTtl } }));
+			for (const { promptCache } of providerFor(await bind()).models) assert.deepEqual(promptCache, lifetimes);
+		}
+	} finally {
+		writeFileSync(configPath, originalConfig);
+	}
+}
+console.log("ok   OMP knows how long Claude Code's cache entries live");
 {
 	const { ensurePersonaStyle } = await import("../src/persona-style.ts");
 	const cwd = process.env.PI_CODING_AGENT_DIR;
@@ -2035,14 +2644,15 @@ console.log("ok   warm fork closes on thinking start or first delta, records usa
 	const body = "Original refresh persona fixture";
 	const ctx = { ...context, systemPrompt: [`You are omp's trusted coding assistant.\n\n# Personality\n${body}\n⁂ Runtime`, ...context.systemPrompt] };
 	try {
-		await run([success("ready")], ctx, options);
+		await run([asked(), assistant("ready"), success("ready")], ctx, options);
 		const turn = queries.at(-1);
 		const root = turn.options.plugins[0].path;
 		const path = join(root, "output-styles", `omp-persona-${turn.options.settings.outputStyle.split(" ").at(-1)}.md`);
 		utimesSync(path, 0, 0);
 		for (let i = 0; i < 8; i++) ensurePersonaStyle(`# Personality\nNewer fixture ${i}`, root);
 		assert.equal(existsSync(path), false, "newer styles evicted the original");
-		const refreshed = await run([warmUsage, warmThinking], ctx, { ...options, maxTokens: 1 });
+		await saveTranscript(turn);
+		const refreshed = await run(warmReply, ctx, { ...options, maxTokens: 1 });
 		assert.equal(refreshed.stopReason, "stop", refreshed.errorMessage);
 		assert.equal(queries.at(-1).options.settings.outputStyle, turn.options.settings.outputStyle);
 		assert.match(readFileSync(path, "utf8"), /Original refresh persona fixture/);
@@ -2185,8 +2795,8 @@ console.log("ok   ordinary limits reach Claude Code in every request path and st
 	assert.equal(after.usage.contextTokens, 40_033);
 }
 console.log("ok   continuations preserve reply text, latest context, per-response cost, terminal length and late Extra Usage");
-if (!AXES["prompt-cache-refresh"]) {
-	const before = queries.length;
+{
+	// OMP's own warmer asks for the refreshes, here during a long tool call and then between two turns.
 	const configPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge.json");
 	const originalConfig = readFileSync(configPath, "utf8");
 	const originalAccount = accountInfo;
@@ -2195,33 +2805,40 @@ if (!AXES["prompt-cache-refresh"]) {
 	const binding = await bind();
 	const manager = SessionManager.create(agentDir, join(agentDir, "journal-real-warmer"));
 	const { runner, options } = await hostBinding(binding, manager);
-	const seed = await run([success("real warmer fixture")], context, options);
-	assert.equal(seed.stopReason, "stop", seed.errorMessage);
-	messages = [warmUsage, warmThinking];
+	const opus = registry.find("claude-bridge", "claude-opus-5-6");
+	const send = (ctx, opts = options) => registered.streamSimple(opus, ctx, opts).result();
+	const round = await openToolRound(send, "toolu_long");
+	await saveTranscript(round.query);
 	const { CacheWarmer } = await import("@oh-my-pi/pi-coding-agent/session/cache-warmer");
 	const onDecision = binding.extensions[0].handlers.get("cache_warming_decision")[0];
+	const terminal = { model: opus, sessionManager: manager, mode: "tui", hasUI: true, agent: { kind: "main" },
+		isIdle: () => idle, hasPendingMessages: () => false };
+	const hit = async function* () {
+		yield* warmReply;
+		throw new Error("the bridge pulled again after the reply");
+	};
+	let request = context;
 	let warmed = Promise.withResolvers();
 	let decided = Promise.withResolvers();
 	let pendingDecision;
 	let streams = 0;
 	let idle = false;
 	const warmer = new CacheWarmer({
-		getMode: () => idle ? "idle" : "streaming",
-		getPromptTokens: () => 100_000,
+		getMode: () => "idle",
+		getPromptTokens: () => 90_000,
 		stream: (model, ctx, opts) => { streams++; return registered.streamSimple(model, ctx, opts); },
 		decide: async (event) => {
 			decided.resolve(event.action);
 			if (pendingDecision) return pendingDecision.promise;
-			return (await onDecision(event, { model, sessionManager: manager, isIdle: () => idle }))?.action ?? event.action;
+			return (await onDecision(event, terminal))?.action ?? event.action;
 		},
 	});
 	warmer.onWarmed = (message, _, refresh) => warmed.resolve({ message, refresh });
 	const timeout = setTimeout(() => {
 		decided.reject(new Error("no warmer decision"));
 		warmed.resolve(undefined);
-	}, 2000);
+	}, 5000);
 	try {
-		const warmModel = { ...model, promptCache: { short: 300 }, cost: { input: 4, output: 20, cacheRead: 0.4, cacheWrite: 5 } };
 		// Run the real decision at its scheduled slot without waiting for the cache TTL
 		// or racing the warmer's strict wall-clock expiry margin.
 		const schedule = globalThis.setTimeout;
@@ -2240,14 +2857,35 @@ if (!AXES["prompt-cache-refresh"]) {
 			return slot;
 		};
 		const startAtScheduledSlot = () => takeScheduledSlot(() => {
-			warmer.start({ model: warmModel, context, options: { ...options, cacheRetention: "short" } }, () => undefined);
+			warmer.start({ model: opus, context: request, options: { ...options, cacheRetention: "short" } }, () => undefined);
 			if (idle) warmer.onAgentSettled();
 		});
+		/** Fires a refresh that stays open once the service has taken it. */
+		const startOpenRefresh = async () => {
+			const accepted = Promise.withResolvers();
+			const ended = Promise.withResolvers();
+			warmed = Promise.withResolvers();
+			warmer.onRefreshEnd = ended.resolve;
+			messages = async function* (closed) {
+				yield warmUsage;
+				accepted.resolve(queries.at(-1));
+				await closed;
+			};
+			(await startAtScheduledSlot())();
+			return { query: await accepted.promise, ended: ended.promise };
+		};
+		const before = queries.length;
+		messages = hit;
 		(await startAtScheduledSlot())();
-		assert.equal(await decided.promise, "warm", "OMP otherwise would replay");
-		assert.equal((await warmed.promise)?.message.usage.cacheRead, 5000, "OMP receives the refresh usage");
+		assert.equal(await decided.promise, "warm", "OMP asks for a refresh while the tool runs");
+		const first = await warmed.promise;
+		assert.equal(first?.message.usage.cacheRead, 5000, "OMP receives the refresh usage");
+		assert.equal(first.refresh.hit, true);
 		assert.equal(streams, 1);
-		assert.equal(queries.length, before + 2, "only the real turn and one refresh reached the SDK");
+		assert.equal(queries.length, before + 1, "one refresh reached the SDK");
+		assert.equal(queries.at(-1).options.resume, round.query.options.sessionId);
+		assert.equal(queries.at(-1).options.resumeSessionAt, "asked");
+		assert.equal(round.query.closed, false, "the conversation still waits for its tool");
 		// Cancel while OMP is waiting on an extension decision. Even approving the
 		// stale decision must not dispatch a refresh.
 		decided = Promise.withResolvers();
@@ -2259,26 +2897,16 @@ if (!AXES["prompt-cache-refresh"]) {
 		pendingDecision.resolve("warm");
 		await new Promise(setImmediate);
 		assert.equal(streams, 1, "late approval cannot replay after cancellation");
-		assert.equal(queries.length, before + 2);
+		assert.equal(queries.length, before + 1);
 
 		// Cancellation after the provider accepted the replay, before generation.
-		const accepted = Promise.withResolvers();
-		const cancelled = Promise.withResolvers();
 		const ledgerPath = join(process.env.PI_CODING_AGENT_DIR, "claude-bridge", "usage-ledger.jsonl");
 		const warmRows = () => readFileSync(ledgerPath, "utf8").trim().split("\n").map(JSON.parse).filter(row => row.kind === "warm");
 		const priorRows = warmRows().length;
-		warmer.onRefreshEnd = cancelled.resolve;
 		pendingDecision = undefined;
-		warmed = Promise.withResolvers();
-		messages = async function* (closed) {
-			yield warmUsage;
-			accepted.resolve();
-			await closed;
-		};
-		(await startAtScheduledSlot())();
-		await accepted.promise;
+		const cancelled = await startOpenRefresh();
 		warmer.cancel();
-		assert.equal((await cancelled.promise).outcome, "aborted");
+		assert.equal((await cancelled.ended).outcome, "aborted");
 		const observed = await Promise.race([warmed.promise, Promise.resolve(undefined)]);
 		assert.equal(observed?.message.stopReason, "aborted");
 		assert.equal(observed.message.usage.cacheRead, 5000, "OMP can journal already-observed usage");
@@ -2289,13 +2917,13 @@ if (!AXES["prompt-cache-refresh"]) {
 		// The first hit spends more than buying out the streaming wait. The
 		// completed recipe is still eligible, but OMP's second decision must stand.
 		messages = [{ ...warmUsage, event: { ...warmUsage.event, message: {
-			usage: { ...warmUsage.event.message.usage, cache_read_input_tokens: 2_000_000 },
-		} } }, warmThinking];
-		const first = await startAtScheduledSlot();
+			usage: { ...warmUsage.event.message.usage, cache_read_input_tokens: 5_000_000 },
+		} } }, ...warmReply.slice(1)];
+		const costly = await startAtScheduledSlot();
 		const next = await takeScheduledSlot(async () => {
 			const ended = Promise.withResolvers();
 			warmer.onRefreshEnd = ended.resolve;
-			first();
+			costly();
 			assert.equal((await ended.promise).outcome, "hit");
 		});
 		const spent = warmer.status.decision;
@@ -2308,42 +2936,82 @@ if (!AXES["prompt-cache-refresh"]) {
 		assert.equal(streams, sent, "subscription must not reverse the streaming spend stop");
 		assert.equal(warmer.status.reason, "refresh spend reached the cost of losing the cache");
 
+		// The tool ends while a refresh runs. The result goes on to Claude at once, and that request reads the cache itself.
+		const overtaken = await startOpenRefresh();
+		request = await round.finish();
+		request = { ...request, messages: request.messages.slice(0, -2) };
+		assert.equal(overtaken.query.closed, true);
+		await overtaken.ended;
+		await saveTranscript(round.query, "answered");
+
 		idle = true;
 		decided = Promise.withResolvers();
 		warmed = Promise.withResolvers();
-		messages = [warmUsage, warmThinking];
+		messages = hit;
+		const between = streams;
 		(await startAtScheduledSlot())();
 		assert.equal(await decided.promise, "stop", "OMP's idle dollar floor would stop");
 		assert.equal((await warmed.promise)?.message.usage.cacheRead, 5000, "a profitable idle refresh still runs on a Claude plan");
-		assert.equal(streams, sent + 1);
+		assert.equal(streams, between + 1);
+		assert.equal(queries.at(-1).options.resumeSessionAt, "answered", "with the tool's result this time");
+		// Between turns, the cache of a session that nobody watches is left to expire.
+		const event = { type: "cache_warming_decision", method: "replay", warmCost: 0.05, missCost: 0.5, spentCost: 0, continuationProbability: 0.15 };
+		const decide = (action, change = {}, more = {}) => onDecision({ ...event, action, ...more }, { ...terminal, ...change });
+		assert.deepEqual(await decide("stop"), { action: "warm" });
+		assert.equal(await decide("warm"), undefined, "OMP's own choice stands");
+		assert.equal(await decide("stop", {}, { warmCost: 0.08 }), undefined, "it doesn't pay");
+		assert.equal(await decide("compact"), undefined);
+		for (const change of [{ mode: "print", hasUI: false }, { mode: "rpc" }, { agent: { kind: "sub" } }, { hasPendingMessages: () => true },
+			{ model: { ...opus, id: "another-model" } }]) {
+			assert.deepEqual(await decide("warm", change), { action: "stop" }, JSON.stringify(change));
+			assert.equal(await decide("stop", change), undefined);
+		}
+		for (const change of [{}, { agent: { kind: "sub" }, mode: "print", hasUI: false }]) {
+			assert.equal(await decide("warm", { ...change, isIdle: () => false }), undefined, "while an agent works, OMP decides");
+			assert.equal(await decide("stop", { ...change, isIdle: () => false }), undefined);
+		}
+		assert.deepEqual(await decide("warm", { sessionManager: { getSessionFile: () => undefined }, isIdle: () => false }), { action: "stop" }, "nothing to send again");
+		assert.equal(await decide("warm", { model: { ...opus, provider: "anthropic" }, mode: "print" }), undefined, "not one of the bridge's models");
 
 		// Switch the actual journal while the SDK is waiting after acceptance.
 		// The host's persistence callback would write to the new journal.
-		const switchAccepted = Promise.withResolvers();
-		const switchEnded = Promise.withResolvers();
 		const oldJournal = manager.getSessionId();
 		const rowsBeforeSwitch = warmRows().length;
-		messages = async function* (closed) {
-			yield warmUsage;
-			switchAccepted.resolve();
-			await closed;
-		};
-		warmer.onRefreshEnd = switchEnded.resolve;
+		const switched = await startOpenRefresh();
 		warmer.onWarmed = (message, _, refresh) => manager.appendModelUsage({
 			purpose: "cache-warm", api: message.api, model: message.model, provider: message.provider,
 			usage: message.usage, stopReason: message.stopReason, cacheRefresh: refresh,
 		}, { sessionId: manager.getSessionId(), parentId: manager.getLeafId() });
-		(await startAtScheduledSlot())();
-		await switchAccepted.promise;
 		await manager.newSession();
 		assert.notEqual(manager.getSessionId(), oldJournal);
 		warmer.cancel();
 		await runner.emit({ type: "session_switch", reason: "new" });
-		assert.equal((await switchEnded.promise).outcome, "aborted");
+		assert.equal((await switched.ended).outcome, "aborted");
 		assert.ok(!manager.getEntries().some((entry) => entry.type === "model_usage"), "refresh usage must not reach the successor journal");
 		assert.equal(warmer.confirmedEntry, undefined);
 		assert.deepEqual(warmRows().slice(rowsBeforeSwitch).map(({ aborted, cacheRead, session }) => [aborted, cacheRead, session]),
 			[[true, 5000, oldJournal.slice(-8)]]);
+
+		// Extra Usage in a side question ends the refreshes of this conversation, a running one included.
+		const seed = async () => {
+			messages = [asked(), assistant("ready"), success("ready")];
+			assert.equal((await send(context)).stopReason, "stop");
+			await saveTranscript(queries.at(-1));
+		};
+		request = context;
+		warmer.onWarmed = undefined;
+		await seed();
+		const charged = await startOpenRefresh();
+		messages = [overage, success("never")];
+		assert.match((await send(context, { ...options, parentSessionId: options.sessionId, sessionId: `${options.sessionId}:side:one` })).errorMessage, /Extra Usage/);
+		assert.equal(charged.query.closed, true);
+		await charged.ended;
+		await seed();
+		assert.deepEqual(await decide("warm"), { action: "stop" }, "not even after another turn");
+		assert.deepEqual(await decide("warm", { isIdle: () => false }), { action: "stop" });
+		await runner.emit({ type: "session_switch", reason: "new" });
+		await seed();
+		assert.equal(await decide("warm"), undefined, "the next conversation starts afresh");
 	} finally {
 		clearTimeout(timeout);
 		warmer.cancel();
@@ -2351,126 +3019,7 @@ if (!AXES["prompt-cache-refresh"]) {
 		accountInfo = originalAccount;
 		writeFileSync(configPath, originalConfig);
 	}
-	console.log("ok   real OMP warming journals cancelled usage, preserves streaming spend stops, and overrides the idle dollar floor");
-} else {
-	// OMP's catalog no longer refreshes bridge models. Drive its extension timers on a virtual clock.
-	const binding = await bind();
-	const manager = SessionManager.create(agentDir, join(agentDir, "journal-idle"));
-	const settings = Settings.isolated({ "providers.cacheWarming": "idle" });
-	const { runner, options } = await hostBinding(binding, manager, undefined, settings);
-	const originalAccount = accountInfo;
-	const clock = Date.now;
-	let now = clock(), timer, pending = false;
-	const ui = {
-		sessionManager: manager, model, hasUI: true, mode: "tui", agent: { kind: "main" },
-		isIdle: () => true, hasPendingMessages: () => pending,
-		setTimeout(callback, delay) {
-			assert.equal(timer, undefined);
-			timer = { callback, delay };
-			return timer;
-		},
-		clearTimer(handle) { assert.equal(handle, timer); timer = undefined; },
-	};
-	const usage = (read, write, extra = {}) => ({ type: "stream_event", event: { type: "message_start",
-		message: { usage: { input_tokens: 3, output_tokens: 1, cache_read_input_tokens: read, cache_creation_input_tokens: write, ...extra } } } });
-	const seed = async (opts = {}, start = usage(0, 100_000)) => {
-		const answer = await run([start, { type: "stream_event", event: { type: "message_stop" } }, success("ready")],
-			context, { ...options, ...opts });
-		assert.equal(answer.stopReason, "stop", answer.errorMessage);
-	};
-	const hit = [usage(100_000, 0), hiddenThinking];
-	const fire = async (batch = hit, late = 0) => {
-		assert.equal(timer?.delay, 270_000, `expected a refresh after ${queries.at(-1).delivered.join(", ")}`);
-		const slot = timer;
-		timer = undefined;
-		now += slot.delay + late;
-		messages = batch;
-		await slot.callback();
-	};
-	try {
-		Date.now = () => now;
-		accountInfo = { apiProvider: "firstParty", subscriptionType: "max", tokenSource: "claude.ai" };
-		await seed();
-		assert.equal(timer, undefined, "headless sessions have no idle timer");
-		await startBinding(binding, ui, settings);
-		await seed({ cacheRetention: "none" });
-		await seed({}, usage(0, 1000));
-		await seed({}, usage(0, 100_000, { cache_creation: { ephemeral_1h_input_tokens: 100_000 } }));
-		assert.equal(timer, undefined, "no disabled, uneconomical or long-lived refresh");
-		await seed();
-		const source = queries.at(-1);
-		await fire();
-		const refresh = queries.at(-1);
-		assert.equal(refresh.options.resume, source.options.sessionId);
-		assert.equal(refresh.options.persistSession, false);
-		assert.equal(refresh.options.forkSession, true);
-		assert.deepEqual(refresh.delivered, ["stream_event", "system"]);
-		assert.equal(refresh.closed, true);
-		await fire([usage(0, 100_000), warmThinking]);
-		assert.equal(timer, undefined, "a miss never rearms");
-		await seed();
-		await fire([usage(100_000, 0, { input_tokens: 20_000 }), hiddenThinking]);
-		assert.equal(timer, undefined, "uncached input can make even a full cache hit too expensive to repeat");
-		await seed();
-		const before = queries.length;
-		pending = true;
-		await fire();
-		pending = false;
-		assert.equal(queries.length, before, "pending user input wins");
-		await seed();
-		await fire(hit, 31_000);
-		assert.equal(queries.length, before + 1, "a sleeping client skips a late refresh");
-		await seed();
-		const old = timer;
-		await seed();
-		assert.notEqual(timer, old);
-		const resumed = queries.length;
-		await old.callback();
-		assert.equal(queries.length, resumed, "a superseded timer cannot refresh the preceding turn");
-		for (let i = 0; i < 6; i++) await fire();
-		assert.equal(timer, undefined, "no refresh past 30 minutes idle");
-		const sideOverage = async () => {
-			const result = await run([overage, success("never")], context, { ...options,
-				parentSessionId: options.sessionId, sessionId: `${options.sessionId}:side:one` });
-			assert.match(result.errorMessage, /Extra Usage/);
-		};
-		await seed();
-		const stopped = timer;
-		assert.ok(stopped);
-		await sideOverage();
-		assert.equal(timer, undefined, "a side overage cancels the main timer");
-		const blockedAt = queries.length;
-		await stopped.callback();
-		assert.equal(queries.length, blockedAt, "a callback queued before cancellation cannot spend");
-		await seed();
-		assert.equal(timer, undefined, "a main turn does not silently rearm after a side overage");
-		await runner.emit({ type: "session_switch", reason: "new" });
-		await seed();
-		assert.ok(timer, "the successor session can warm after a side overage");
-		const accepted = Promise.withResolvers();
-		const running = fire(async function* (closed) {
-			yield usage(100_000, 0);
-			accepted.resolve(queries.at(-1));
-			await closed;
-		});
-		const active = await accepted.promise;
-		await sideOverage();
-		assert.equal(active.closed, true, "a side overage also closes an active main refresh");
-		await running;
-		assert.equal(timer, undefined);
-		await runner.emit({ type: "session_switch", reason: "new" });
-		await seed();
-		assert.ok(timer, "the successor session can warm after a cancelled refresh");
-		await fire([overage, ...hit]);
-		assert.deepEqual(queries.at(-1).delivered, ["rate_limit_event"]);
-		await seed();
-		assert.equal(timer, undefined, "a later turn cannot re-enable warming after Extra Usage");
-	} finally {
-		Date.now = clock;
-		accountInfo = originalAccount;
-		await runner.emit({ type: "session_shutdown" });
-	}
-	console.log("ok   interactive idle refreshes respect cache hits, age, session ownership, pending input and billing");
+	console.log("ok   OMP's cache refreshes run during a tool call and between turns, make way for the next request, and stop on Extra Usage");
 }
 {
 	const directory = join(agentDir, "journal-lifecycle");
@@ -2497,6 +3046,204 @@ if (!AXES["prompt-cache-refresh"]) {
 	assert.equal(parentQuery.closed, true);
 }
 console.log("ok   OMP parent, child and sibling lifecycle events close only their own parked query");
+// OMP can load the bridge more than once, and can run a session on another thread. Whichever
+// registration a request reaches, the session it belongs to continues in its own query.
+const bindCopy = (factory) => bindPreparedExtensions([{ ...prepared[0], factory }], agentDir);
+/** Asks for a tool in a new query, which then waits for the result and replies with it. */
+async function openToolRound(send, id) {
+	messages = async function* (closed) {
+		const { mcpServers } = queries.at(-1).options;
+		yield asked();
+		yield toolRequest(id);
+		const result = await Promise.race([closed, withToolClient(mcpServers["custom-tools"], (client) =>
+			client.callTool({ name: "read", arguments: {} }, undefined, { signal: AbortSignal.timeout(5000) }))]);
+		const [{ text }] = result.content;
+		yield* [asked("answered"), assistant(text), success(text)];
+	};
+	const call = await send(context);
+	assert.equal(call.stopReason, "toolUse", call.errorMessage);
+	const query = queries.at(-1);
+	const history = { ...context, messages: [...context.messages, call, toolResult(id, `result of ${id}`)] };
+	return { query, async finish() {
+		const before = queries.length;
+		const answer = await send(history);
+		assert.equal(answer.content[0]?.text, `result of ${id}`, answer.errorMessage);
+		assert.equal(queries.length, before, "the result goes to the waiting query");
+		await new Promise(setImmediate);
+		return { ...history, messages: [...history.messages, answer, { role: "user", content: "next", timestamp: 4 }] };
+	} };
+}
+/** Sends the next prompt, which has to resume the conversation of `query`. */
+async function followUp(send, history, { options: { resume, sessionId = resume } }) {
+	messages = [success("followed up")];
+	const answer = await send(history);
+	assert.equal(answer.content[0]?.text, "followed up", answer.errorMessage);
+	assert.ok(sessionId);
+	assert.equal(queries.at(-1).options.resume, sessionId);
+	await new Promise(setImmediate);
+}
+{
+	const directory = join(agentDir, "journal-copies");
+	const { default: secondFactory } = await import("../src/index.ts?copy=isolated");
+	assert.notEqual(secondFactory, extension);
+	const second = await bindCopy(secondFactory);
+	const main = await hostBinding(parent, SessionManager.create(agentDir, directory));
+	const isolated = await hostBinding(second, SessionManager.create(agentDir, directory));
+	let provider = registered;
+	const from = ({ options }) => (ctx) => provider.streamSimple(model, ctx, options).result();
+	const parentRound = await openToolRound(from(main), "toolu_copy_parent");
+	provider = providerFor(second);
+	const isolatedRound = await openToolRound(from(isolated), "toolu_copy_isolated");
+	const history = await parentRound.finish();
+	await followUp(from(main), history, parentRound.query);
+	provider = registered;
+	await followUp(from(isolated), await isolatedRound.finish(), isolatedRound.query);
+
+	provider = providerFor(second);
+	const lastRound = await openToolRound(from(main), "toolu_copy_last");
+	await isolated.runner.emit({ type: "session_shutdown" });
+	assert.equal(lastRound.query.closed, false, "the other copy's session ended, not this one");
+	await lastRound.finish();
+	const { stopReason } = await from(isolated)(context);
+	assert.equal(stopReason, "aborted", "an ended session stays ended in both copies");
+	/** The copies that ran a session's turns, by the module ID that starts their debug lines. */
+	const copiesServing = ({ options }) => [...new Set(readFileSync(debugPath, "utf8").split("\n")
+		.filter((line) => line.includes(`session=${options.sessionId}`)).map((line) => line.match(/^\[.+?\] \[(\w+)\]/)[1]))];
+	assert.equal(copiesServing(main).length, 1);
+	assert.equal(copiesServing(isolated).length, 1);
+	assert.notDeepEqual(copiesServing(main), copiesServing(isolated));
+
+	// A version that shares other bindings can't use this copy's queries, but can take the session over.
+	const key = Symbol.for("omp-agent-sdk-bridge/bindings");
+	const bindings = globalThis[key];
+	delete globalThis[key];
+	const { default: otherVersion } = await import("../src/index.ts?copy=other-version");
+	globalThis[key] = bindings;
+	provider = providerFor(await bindCopy(otherVersion));
+	messages = [success("taken over")];
+	const answer = await from(main)(history);
+	assert.equal(answer.content[0]?.text, "taken over", answer.errorMessage);
+	const { sessionPath } = await import("../src/session-extend.ts");
+	assert.match(readFileSync(sessionPath(queries.at(-1).options.resume, agentDir), "utf8"), /result of toolu_copy_parent/);
+	await main.runner.emit({ type: "session_shutdown" });
+}
+console.log("ok   two loaded copies of the bridge keep serving each session from the copy that owns it");
+{
+	const { RpcLink } = await import("@oh-my-pi/pi-coding-agent/thread/rpc");
+	const { proxyStreamSimple, toWireMirrorBatch } = await import("@oh-my-pi/pi-coding-agent/thread/services/model-registry-mirror");
+	const projects = join(process.env.CLAUDE_CONFIG_DIR, "projects");
+	let provider = registered;
+	/** A session in a worker thread: its requests, and the main thread's calls to its hook, cross OMP's link. */
+	const hostInWorker = async (manager) => {
+		const { port1, port2 } = new MessageChannel();
+		const link = (name, port) => new RpcLink({
+			send: (frame) => port.postMessage(frame),
+			listen: (receive) => {
+				port.onmessage = ({ data }) => receive(data);
+				return () => port.close();
+			},
+		}, { name });
+		const mainThread = link("main", port1), worker = link("worker", port2);
+		mainThread.handle("stream", (...request) =>
+			toWireMirrorBatch({ changes: [{ kind: "register", config: provider }] }, registry).changes[0].config.streamOnMain(...request));
+		worker.handle("settle", () => {});
+		const binding = await bind();
+		binding.runtime.getActiveTools = () => ["read", "bash", "lsp"];
+		const session = await hostBinding(binding, manager);
+		const streamSimple = proxyStreamSimple((...request) => worker.call("stream", ...request));
+		return {
+			...session,
+			send: (ctx, opts) => streamSimple(model, ctx, { ...session.options, ...opts }).result(),
+			/** Resolves once the main thread has seen all that the worker sent before. */
+			settle: () => mainThread.call("settle"),
+			exit: () => mainThread.close("worker exited"),
+		};
+	};
+	const directory = join(agentDir, "journal-hosted");
+	const manager = SessionManager.create(agentDir, directory);
+	const first = await hostInWorker(manager);
+	const other = await hostInWorker(SessionManager.create(agentDir, directory));
+	const firstRound = await openToolRound(first.send, "toolu_hosted_first");
+	assert.match(firstRound.query.options.env.CLAUDE_AGENT_SDK_CLIENT_APP, /^omp-agent-sdk-bridge\//);
+	const otherRound = await openToolRound(other.send, "toolu_hosted_other");
+	// Another subagent starts and registers the provider again, from another copy of the bridge.
+	const second = await bindCopy((await import("../src/index.ts?copy=isolated")).default);
+	provider = providerFor(second);
+	// OMP's cache refreshes cross the link as well, each for its own conversation.
+	const replay = { maxTokens: 1, cacheReplay: true };
+	for (const [{ send }, { query }] of [[first, firstRound], [other, otherRound]]) {
+		await saveTranscript(query);
+		messages = warmReply;
+		const refreshed = await send(context, replay);
+		assert.equal(refreshed.usage.cacheRead, 5000, refreshed.errorMessage);
+		assert.equal(queries.at(-1).options.resume, query.options.sessionId);
+		assert.equal(queries.at(-1).options.resumeSessionAt, "asked");
+		assert.equal(query.closed, false);
+	}
+	const controller = new AbortController();
+	messages = async function* (closed) {
+		yield warmUsage;
+		controller.abort();
+		await closed;
+	};
+	assert.equal((await first.send(context, { ...replay, signal: controller.signal })).stopReason, "aborted");
+	assert.equal(queries.at(-1).closed, true, "OMP can call a refresh off from the worker");
+	messages = [warmUsage, overage, ...warmReply.slice(1)];
+	assert.match((await other.send(context, replay)).errorMessage, /Extra Usage/);
+	const sent = queries.length;
+	assert.equal((await other.send(context, replay)).stopReason, "error");
+	assert.equal(queries.length, sent, "Extra Usage ends the refreshes of that subagent");
+	const history = await firstRound.finish();
+	await followUp(first.send, history, firstRound.query);
+	provider = registered;
+
+	const lastRound = await openToolRound(first.send, "toolu_hosted_last");
+	await first.runner.emit({ type: "session_shutdown" });
+	await first.settle();
+	assert.equal(lastRound.query.closed, true, "the end of the session reaches the main thread");
+	assert.equal(otherRound.query.closed, false);
+	const before = queries.length;
+	assert.equal((await first.send(context)).stopReason, "aborted");
+	assert.equal(queries.length, before, "an ended session sends nothing");
+	const revived = await hostInWorker(manager);
+	messages = [success("revived")];
+	const answer = await revived.send({ ...history, tools: [...context.tools, { ...context.tools[0], name: "bash" }] });
+	assert.equal(answer.content[0]?.text, "revived", answer.errorMessage);
+	assert.ok(queries.at(-1).options.resume, "OMP can wake it again, with its history");
+	assert.equal(queries.at(-1).options.toolAliases.lsp, "mcp__custom-tools__bash", "the worker tells which tools OMP runs there");
+	messages = [overage, success("unexpected overage reply")];
+	assert.match((await revived.send(context)).errorMessage, /Extra Usage/);
+	await otherRound.finish();
+	const crashed = await openToolRound(other.send, "toolu_hosted_crash");
+	other.exit();
+	assert.equal(crashed.query.closed, true, "so does the end of its thread");
+
+	const beforeFiles = readdirSync(projects, { recursive: true }).sort();
+	const unsaved = await hostInWorker(SessionManager.inMemory(agentDir));
+	const upTo5s = (event) => Promise.race([event, new Promise((resolve) => { setTimeout(resolve, 5000).unref(); })]);
+	messages = async function* (closed, input) {
+		yield success("not saved");
+		await upTo5s(input.next());
+		yield success("still the same query");
+		await upTo5s(closed);
+	};
+	const reply = await unsaved.send(context);
+	const query = queries.at(-1);
+	const next = { ...context, messages: [...context.messages, reply, { role: "user", content: "next", timestamp: 4 }] };
+	const followed = await unsaved.send(next);
+	assert.equal(followed.content[0]?.text, "still the same query", followed.errorMessage);
+	assert.equal(queries.at(-1), query);
+	assert.equal(query.options.persistSession, false);
+	assert.deepEqual(readdirSync(projects, { recursive: true }).sort(), beforeFiles, "a session OMP doesn't save leaves no transcript");
+	await unsaved.runner.emit({ type: "session_shutdown" });
+	await unsaved.settle();
+	assert.equal(query.closed, true);
+
+	const payload = { fixture: "another provider's request" };
+	assert.equal(await revived.options.onPayload(payload, { ...model, provider: "anthropic" }), payload);
+	for (const { exit } of [first, revived, unsaved]) exit();
+}
+console.log("ok   sessions in worker threads keep their own conversation until they or their thread end");
 {
 	const { readdirSync } = await import("node:fs");
 	const binding = await bind();
@@ -2644,8 +3391,9 @@ console.log("ok   AskClaude accepts only explicit off on boolean and enum privac
 		const subAsk = subBinding.extensions[0].tools.get("AskClaude").definition;
 		accountInfo = { apiProvider: "firstParty", subscriptionType: "Claude Pro" };
 		const options = { sessionId: "billing-subscription" };
-		assert.equal((await run([success("verified")], context, options, sub)).content[0]?.text, "verified");
-		const replay = () => run([warmUsage, warmThinking], context, { ...options, maxTokens: 1 }, sub);
+		assert.equal((await run([asked(), assistant("verified"), success("verified")], context, options, sub)).content[0]?.text, "verified");
+		await saveTranscript(queries.at(-1));
+		const replay = () => run(warmReply, context, { ...options, maxTokens: 1 }, sub);
 		assert.equal((await replay()).usage.cacheRead, 5000, "a verified SDK subscription may omit the key source");
 		for (const info of [
 			{ apiProvider: "firstParty" },
@@ -2984,7 +3732,8 @@ console.log("ok   OMP tool intent labels do not interrupt an unsaved tool round"
 			const mirror = readFileSync(file, "utf8");
 			assert.match(mirror, /Reading both parts\./);
 			assert.match(mirror, /first result/);
-			assert.doesNotMatch(mirror, /toolu_second|no tool result recorded|original_signature/);
+			assert.match(mirror, /"tool_use_id":"toolu_second","content":"No result provided","is_error":true/);
+			assert.doesNotMatch(mirror, /no tool result recorded|original_signature/);
 			appendFileSync(file, JSON.stringify({ type: "marker", note: "unchanged topic" }) + "\n");
 			messages = [success("Still reading.")];
 			assert.equal(await aside("And now?"), "Still reading.");
@@ -3064,14 +3813,22 @@ console.log("ok   cancellation, replacement and session changes release parked a
 console.log("ok   OMP retries schema failures within its cap without repeating completed tools");
 
 {
+	// Claude Code runs a call by its MCP name or an alias, and refuses any other name without asking the bridge.
 	const { z } = await import("zod");
 	const args = { file_path: "legacy marker", path: "current marker" };
-	for (const frame of ["streamed MCP", "completed MCP", "native Read"]) {
-		const native = frame === "native Read";
-		const name = native ? "Read" : "mcp__custom-tools__read";
-		const id = "toolu_replacement_read";
-		const expected = native ? { path: args.file_path } : args;
-		const input = native ? { file_path: args.file_path } : args;
+	const refused = { type: "tool_use", id: "toolu_refused", name: "Read", input: { file_path: "refused marker" } };
+	for (const streamed of [true, false]) for (const name of ["mcp__custom-tools__read", "read"]) {
+		const label = `${name}, ${streamed ? "streamed" : "completed"}`;
+		const reply = function* (id, ...blocks) {
+			if (!streamed) return yield { type: "assistant", message: { id, content: blocks, stop_reason: "tool_use" } };
+			const frames = blocks.flatMap((block, index) => [
+				{ type: "content_block_start", index, content_block: { ...block, input: {} } },
+				{ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: JSON.stringify(block.input) } },
+				{ type: "content_block_stop", index },
+			]);
+			for (const event of [{ type: "message_start", message: { id } }, ...frames,
+				{ type: "message_delta", delta: { stop_reason: "tool_use" } }, { type: "message_stop" }]) yield { type: "stream_event", event };
+		};
 		const executed = [];
 		await withSessionTool({
 			name: "read",
@@ -3082,30 +3839,43 @@ console.log("ok   OMP retries schema failures within its cap without repeating c
 			},
 		}, async (session) => {
 			messages = async function* () {
-				if (frame === "streamed MCP") {
-					for (const event of [
-						{ type: "content_block_start", index: 0, content_block: { type: "tool_use", id, name, input: {} } },
-						{ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } },
-						{ type: "content_block_stop", index: 0 },
-						{ type: "message_delta", delta: { stop_reason: "tool_use" } },
-						{ type: "message_stop" },
-					]) yield { type: "stream_event", event };
-				} else yield { type: "assistant", message: { content: [{ type: "tool_use", id, name, input }] } };
+				yield* reply("msg_refused", refused);
+				yield* reply("msg_mixed", refused, { type: "tool_use", id: "toolu_replacement_read", name, input: args });
 				const { options } = queries.at(-1);
+				assert.equal(options.toolAliases[refused.name], undefined, "the user's own rules for a built-in tool must not reach OMP's");
+				const called = (options.toolAliases[name] ?? name).replace("mcp__custom-tools__", "");
 				const result = await withToolClient(options.mcpServers["custom-tools"], (client) =>
-					client.callTool({ name: "read", arguments: expected }, undefined, { signal: AbortSignal.timeout(2000) }));
-				assert.equal(result.content[0]?.text, "replacement read result");
+					client.callTool({ name: called, arguments: args }, undefined, { signal: AbortSignal.timeout(2000) }));
+				assert.equal(result.content[0]?.text, "replacement read result", label);
 				yield success("read completed");
 			};
 			await session.prompt("Run the inert read tool.");
-			assert.deepEqual(executed, [expected], frame);
-			const answer = session.messages.findLast((msg) => msg.role === "assistant");
+			assert.deepEqual(executed, [args], label);
+			const [calling, answer] = session.messages.filter((msg) => msg.role === "assistant");
+			assert.deepEqual(calling.content.map((block) => [block.type, block.name]), [["toolCall", "read"]], label);
 			assert.equal(answer.stopReason, "stop", answer.errorMessage);
 			assert.equal(answer.content[0]?.text, "read completed");
 		});
 	}
 }
-console.log("ok   MCP replacements keep distinct arguments and native Read still maps its alias");
+console.log("ok   a tool call runs once and unchanged under either of its names; one that Claude Code refuses never reaches OMP");
+{
+	const binding = await bind();
+	binding.runtime.getActiveTools = () => ["read", "bash", "lsp", "AskClaude"];
+	const { runner, options } = await hostBinding(binding, SessionManager.inMemory(agentDir));
+	const tools = ["read", "bash", "my.tool", "my_tool"].map((name) => ({ ...context.tools[0], name }));
+	const answer = await run([success("listed")], { ...context, tools }, options);
+	assert.equal(answer.stopReason, "stop", answer.errorMessage);
+	const { toolAliases, mcpServers } = queries.at(-1).options;
+	assert.deepEqual(toolAliases, {
+		read: "mcp__custom-tools__read", bash: "mcp__custom-tools__bash", "my.tool": "mcp__custom-tools__my_tool",
+		lsp: "mcp__custom-tools__bash", "mcp__custom-tools__lsp": "mcp__custom-tools__bash",
+	});
+	const { tools: listed } = await withToolClient(mcpServers["custom-tools"], (client) => client.listTools());
+	assert.deepEqual(listed.map((tool) => tool.name), ["read", "bash", "my_tool"]);
+	await runner.emit({ type: "session_shutdown" });
+}
+console.log("ok   Claude can call every tool that OMP runs, also those offered only as `bash` commands");
 
 {
 	// OMP 19.4+ stamps thinking.duration on both the provider's stream and its
@@ -3326,6 +4096,90 @@ console.log("ok   cut-off response followed by second message_start clears stale
 	assert.equal(abortedRes.stopReason, "aborted");
 }
 console.log("ok   interleaved steers, mid-turn tool updates, and persistent Turn-2 abort signals work end-to-end");
+{
+	const said = (role, attribution, content, extra) => ({ role, attribution, content, timestamp: 4, ...extra });
+	const typed = said("user", "user", "also check c.txt");
+	const report = said("developer", "agent", [{ type: "text", text: "Alpha is done" }]);
+	const stream = (event, extra) => ({ type: "stream_event", event, ...extra });
+	const reply = (text, extra) => [
+		stream({ type: "message_start", message: { id: `msg_${text}`, usage: { input_tokens: 2, output_tokens: 1 } } }, extra),
+		stream({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+		stream({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } }),
+		stream({ type: "content_block_stop", index: 0 }),
+		stream({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } }),
+		stream({ type: "message_stop" }),
+	];
+	/** One tool round whose result OMP returns together with `arrived`. `rest` is what Claude Code does after it. */
+	const round = async (sessionId, arrived, rest) => {
+		const written = [];
+		const open = [];
+		messages = async function* (closed, input) {
+			let ended = false;
+			yield toolRequest("toolu_mid");
+			void (async () => { for await (const message of input) written.push(message); ended = true; })();
+			await withToolClient(queries.at(-1).options.mcpServers["custom-tools"], (client) => client.callTool({ name: "read", arguments: {} }));
+			for (const message of rest(written)) {
+				yield message;
+				if (message.type !== "result") continue;
+				await new Promise(setImmediate);
+				open.push(!ended);
+			}
+		};
+		const opt = { sessionId, cwd: agentDir };
+		const call = await registered.streamSimple(model, context, opt).result();
+		const answer = await registered.streamSimple(model, { ...context, messages: [...context.messages, call, ...arrived] }, opt).result();
+		assert.equal(answer.stopReason, "stop", answer.errorMessage);
+		return { written, open, text: answer.content.map((block) => block.text) };
+	};
+	const echoes = (written) => written.filter((message) => !message.isSynthetic).map(({ uuid }) => ({ type: "user", isReplay: true, uuid }));
+
+	// Only the user's own text goes in as theirs, in OMP's order, and a keyword's notice stays with the text it belongs to.
+	const chart = { type: "image", mimeType: "image/png", data: btoa("chart") };
+	const image = { type: "image", source: { type: "base64", media_type: "image/png", data: chart.data } };
+	const { written, open } = await round("mid-turn-authors", [
+		typed,
+		toolResult("toolu_mid", "A"),
+		report,
+		said("user", "agent", [{ type: "text", text: "Images attached to async-result." }, chart]),
+		said("user", "agent", "Question from Beta"),
+		said("developer", undefined, "/reminder about @c.txt"),
+		said("developer", "user", "<system-notice>User message: orchestration request.</system-notice>"),
+		said("user", "user", [{ type: "text", text: "orchestrate this chart" }, chart]),
+		said("user", "agent", "Message from your parent", { parentIrc: { from: "Main", body: "Message from your parent" } }),
+	], (written) => [...echoes(written), ...reply("done"), success("done")]);
+	const text = (text) => ({ type: "text", text });
+	const regular = (...content) => ({ type: "user", message: { role: "user", content }, parent_tool_use_id: null, priority: "next" });
+	assert.deepEqual(written.map(({ uuid, ...message }) => message), [
+		regular(text("also check c.txt")),
+		{ ...regular(text("Alpha is done"), text("Images attached to async-result."), image, text("Question from Beta"), text("/reminder about @c.txt")),
+			isSynthetic: true, client_composed: true },
+		regular(text("<system-notice>User message: orchestration request.</system-notice>"), text("orchestrate this chart"), image, text("Message from your parent")),
+	]);
+	assert.deepEqual(open, [false], "the input closes with the turn that read everything");
+
+	// Claude Code needn't echo what the user didn't write. A reply after the tool results has read it, streamed or not.
+	for (const [label, batch] of [["streamed", reply("done")], ["whole", [assistant("done")]]]) {
+		const { open } = await round(`mid-turn-${label}`, [toolResult("toolu_mid", "A"), report], () => [...batch, success("done")]);
+		assert.deepEqual(open, [false], `a ${label} reply settles a subagent's message`);
+	}
+
+	// A user's hook can end the turn right after the tools ran. What arrived with the results then starts turns
+	// of its own, so the input stays open until the last of them has been read.
+	const hookStopped = { ...success(""), stop_reason: "tool_use", terminal_reason: "hook_stopped" };
+	const turns = (written) => [hookStopped, ...written.flatMap(({ uuid, isSynthetic }, i) => [
+		...(isSynthetic ? [] : [{ type: "user", isReplay: true, uuid }]),
+		...reply(`turn ${i}`, { user_message_uuids: [uuid] }),
+		{ ...success(`turn ${i}`), user_message_uuids: [uuid] },
+	])];
+	const stopped = await round("mid-turn-stopped", [toolResult("toolu_mid", "A"), report, typed, report], turns);
+	assert.deepEqual(stopped.open, [true, true, true, false]);
+	assert.deepEqual(stopped.text, ["turn 0", "turn 1", "turn 2"]);
+	// Another hook can refuse the waiting message: its turn has a result and no reply.
+	const refused = await round("mid-turn-refused", [toolResult("toolu_mid", "A"), report],
+		([{ uuid }]) => [hookStopped, { ...success("blocked by a hook"), stop_reason: null, user_message_uuids: [uuid] }]);
+	assert.deepEqual(refused.open, [true, false]);
+}
+console.log("ok   mid-turn messages keep their author and order, and the input stays open until Claude has read them");
 {
 	// A1-02: aborting during async onPayload on tool-result delivery returns aborted, not error.
 	const opt = { sessionId: "abort-during-onpayload", cwd: agentDir };

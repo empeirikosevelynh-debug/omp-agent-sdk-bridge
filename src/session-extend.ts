@@ -7,8 +7,7 @@
 import { randomUUID } from "crypto";
 import { closeSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync } from "fs";
 import { dirname } from "path";
-import { getSessionPath, normalizeProjectPath, openSession, serializeRecord, type Session } from "cc-session-io";
-import { convertPiMessages } from "./convert.js";
+import { getSessionPath, normalizeProjectPath, openSession, serializeRecord, Session } from "cc-session-io";
 
 export function sessionPath(sessionId: string, cwd: string): string {
 	return getSessionPath(sessionId, normalizeProjectPath(cwd), process.env.CLAUDE_CONFIG_DIR);
@@ -53,49 +52,30 @@ export function sessionFileHasEntry(sessionId: string, cwd: string, uuid: string
 	});
 }
 
-/** A tool round of a running query, in OMP's messages and in Claude Code's records. */
-export interface ToolRound {
-	/** OMP messages through the assistant message whose tool calls the round answered. */
-	cursor: number;
-	toolUseIds: readonly string[];
-}
-
 /**
- * The newest of `rounds` whose tool_use records Claude Code has written, with the
- * byte offset just past the last of them. Searches complete lines from `from` (a
- * line boundary). Claude Code can write a round's records after the round's results
- * already reached the bridge, so this is only answered when rolling back, not at
- * the round itself.
+ * Where a request ends in the data of Claude Code's file, found by the message `uuid` it ended with: its last transcript
+ * entry, and the bytes through it. Claude Code adds entries of its own after that message, such as its environment note.
+ * Undefined while it hasn't written them.
  */
-export function latestRoundOnDisk(data: Buffer, from: number, rounds: readonly ToolRound[]): { round: ToolRound; bytes: number } | undefined {
-	const lineEnds = new Map<string, number>();
-	let start = from;
-	let lineEnd = data.indexOf(0x0a, start);
+export function requestEnd(data: Buffer, uuid: string): { uuid: string; bytes: number } | undefined {
+	let end: { uuid: string; bytes: number } | undefined;
+	let start = 0;
 	// Complete lines only: Claude Code may be mid-write.
-	while (lineEnd >= 0) {
+	for (let lineEnd = data.indexOf(0x0a); lineEnd >= 0; lineEnd = data.indexOf(0x0a, start)) {
 		const line = data.subarray(start, lineEnd);
-		if (line.includes('"tool_use"')) {
-			for (const id of toolUseIdsIn(line.toString("utf-8"))) lineEnds.set(id, lineEnd + 1);
-		}
 		start = lineEnd + 1;
-		lineEnd = data.indexOf(0x0a, start);
+		if (!end && !line.includes(uuid)) continue;
+		let entry: { type?: string; uuid?: string; parentUuid?: string | null; attachment?: { source_uuid?: string } };
+		try { entry = JSON.parse(line.toString("utf-8")); } catch { continue; }
+		if (!entry.uuid) continue;
+		if (!end) {
+			// A message that arrived mid-turn gets an entry of its own, which names the message it came from.
+			if (entry.uuid === uuid || entry.attachment?.source_uuid === uuid) end = { uuid: entry.uuid, bytes: start };
+		// The reply, or Claude Code's note that the user stopped it.
+		} else if (entry.type === "assistant" || entry.type === "user") break;
+		else if (entry.parentUuid === end.uuid) end = { uuid: entry.uuid, bytes: start };
 	}
-	for (let i = rounds.length - 1; i >= 0; i--) {
-		const ends = rounds[i].toolUseIds.map((id) => lineEnds.get(id));
-		if (ends.length > 0 && ends.every((end) => end !== undefined)) return { round: rounds[i], bytes: Math.max(...ends) };
-	}
-	return undefined;
-}
-
-function toolUseIdsIn(line: string): string[] {
-	try {
-		const record = JSON.parse(line) as { type?: string; message?: { content?: unknown } };
-		const content = record.type === "assistant" ? record.message?.content : undefined;
-		if (!Array.isArray(content)) return [];
-		return content.filter((b) => b?.type === "tool_use" && typeof b.id === "string").map((b) => b.id as string);
-	} catch {
-		return [];
-	}
+	return end;
 }
 
 export interface CleanState {
@@ -106,8 +86,8 @@ export interface CleanState {
 	cleanCursor?: number;
 	/** Bytes of the file that mirror priors[0..cleanCursor) as CC wrote them. */
 	cleanBytes?: number;
-	/** Tool rounds of the running query after cleanCursor, oldest first. */
-	toolRounds?: readonly ToolRound[];
+	/** The latest request that got a reply: the uuid of the message it ended with, and how many of the prior messages it held. */
+	request?: { uuid: string; cursor: number };
 	/** A query completed: the whole file is clean, through the final assistant message after `cursor`. */
 	completed?: boolean;
 	needsRebuild?: boolean;
@@ -115,75 +95,82 @@ export interface CleanState {
 	forceRotate?: boolean;
 }
 
-export interface Extended {
-	sessionId: string;
-	cleanBytes: number | undefined;
+interface Appended {
 	keptRecords: number;
 	totalRecords: number;
+	/** The entry to resume at. */
+	resumeAt: string | undefined;
+}
+
+export interface Extended extends Appended {
+	sessionId: string;
+	cleanBytes: number | undefined;
 	convertedMessages: number;
 }
 
 /**
  * After a completed query the file is extended in place. After an aborted or
- * failed one, CC's records are kept verbatim through the newest tool round it has
- * written, or else through the bytes measured when the query started (into a fresh
+ * failed one, CC's records are kept verbatim through its latest request that got
+ * a reply, or else through the bytes measured when the query started (into a fresh
  * id when an orphan writer may still be flushing), and OMP's later messages are
- * converted after them. Undefined when there is no clean prefix to keep; the
- * caller then rebuilds from OMP's history.
+ * converted after them. `answersRequest` says that the first of those is the reply
+ * to the request before it. Undefined when there is nothing to keep; the caller
+ * then rebuilds from OMP's history.
  */
 export function extendCleanSession<M extends { role?: string }>(
 	state: CleanState,
 	priorMessages: readonly M[],
 	cwd: string,
-	importTail: (session: Session, messages: M[], answeredResults?: M[]) => void,
+	model: string | undefined,
+	importTail: (session: Session, messages: M[], answersRequest: boolean) => void,
 ): Extended | undefined {
-	let tail = priorMessages.slice(state.cursor);
-	let targetId = state.sessionId;
+	let { sessionId, cursor } = state;
+	let answersRequest = false;
 	if (state.completed && !state.needsRebuild) {
 		// CC already wrote the final assistant message that follows `cursor`.
-		if (tail[0]?.role === "assistant") tail = tail.slice(1);
-	} else if (state.cleanBytes !== undefined && state.cleanBytes > 0) {
-		const cleanCursor = state.cleanCursor;
-		if (cleanCursor === undefined || !Number.isSafeInteger(cleanCursor) || cleanCursor < 0 || cleanCursor > priorMessages.length) return undefined;
-		const file = readFileSync(sessionPath(state.sessionId, cwd));
-		// Keeping CC's records for the query's tool rounds keeps the requests it sent
-		// for them: converting those rounds from OMP's messages diverged from what was
-		// sent, and past the API's 20-block cache lookback nothing after the system
-		// prompt was read.
-		const rounds = (state.toolRounds ?? []).filter((r) => r.cursor > cleanCursor && r.cursor <= priorMessages.length && priorMessages[r.cursor - 1]?.role === "assistant");
-		const latest = latestRoundOnDisk(file, state.cleanBytes, rounds);
-		tail = priorMessages.slice(latest?.round.cursor ?? cleanCursor);
-		const bytes = file.subarray(0, latest?.bytes ?? state.cleanBytes);
-		const end = bytes.lastIndexOf(0x0a);
-		if (end < 0) return undefined;
-		targetId = state.forceRotate ? randomUUID() : state.sessionId;
-		const lines = bytes.subarray(0, end).toString("utf-8").split("\n").filter(Boolean).map((line) => {
+		if (priorMessages[cursor]?.role === "assistant") cursor++;
+	} else {
+		const { cleanBytes, cleanCursor, request } = state;
+		if (cleanBytes === undefined || cleanCursor === undefined || !Number.isSafeInteger(cleanCursor) || cleanCursor < 0 || cleanCursor > priorMessages.length) return undefined;
+		const file = readFileSync(sessionPath(sessionId, cwd));
+		// Keeping CC's records for a request keeps the cache entry it wrote: converting
+		// the turn from OMP's messages diverged from what was sent, and past the API's
+		// 20-block cache lookback nothing after the system prompt was read.
+		const end = request && request.cursor >= cleanCursor ? requestEnd(file, request.uuid) : undefined;
+		answersRequest = end !== undefined;
+		cursor = end ? request!.cursor : cleanCursor;
+		const bytes = file.subarray(0, end?.bytes ?? cleanBytes);
+		const lastLine = bytes.lastIndexOf(0x0a);
+		if (lastLine < 0) return undefined;
+		const targetId = state.forceRotate ? randomUUID() : sessionId;
+		const lines = bytes.subarray(0, lastLine).toString("utf-8").split("\n").filter(Boolean).map((line) => {
 			const record = JSON.parse(line) as Record<string, unknown>;
 			if ("sessionId" in record) record.sessionId = targetId;
 			return JSON.stringify(record);
 		});
 		writeMirror(sessionPath(targetId, cwd), lines.join("\n") + "\n", state.forceRotate ? "wx" : "w");
-	} else {
-		return undefined;
+		sessionId = targetId;
 	}
-	const session = openSession({ sessionId: targetId, projectPath: cwd, claudeDir: process.env.CLAUDE_CONFIG_DIR });
-	const keptRecords = session.records.length;
-	// A clean point taken at a tool round ends on Claude Code's tool_use records. Collect
-	// every toolResult before the next assistant turn (even across interleaved steers),
-	// since importMessages would drop results whose tool_use lives in the kept CC records.
-	const nextAssistant = tail.findIndex((m) => m.role === "assistant");
-	const roundSlice = nextAssistant < 0 ? tail : tail.slice(0, nextAssistant);
-	const results = roundSlice.filter((m) => m.role === "toolResult");
-	const rest = [
-		...roundSlice.filter((m) => m.role !== "toolResult"),
-		...(nextAssistant < 0 ? [] : tail.slice(nextAssistant)),
-	];
-	if (results.length > 0) {
-		const [message] = convertPiMessages(results as never[]).anthropicMessages;
-		const blocks = Array.isArray(message?.content) ? message.content : [];
-		session.addToolResults(blocks.flatMap((b) => b.type === "tool_result" ? [{ toolUseId: b.tool_use_id, content: b.content, isError: b.is_error }] : []));
-	}
-	importTail(session, rest, results);
+	const tail = priorMessages.slice(cursor);
+	const appended = appendToSession(sessionId, cwd, model, (session) => importTail(session, tail, answersRequest));
+	return { sessionId, cleanBytes: sessionFileBytes(sessionId, cwd), convertedMessages: tail.length, ...appended };
+}
+
+/**
+ * Adds messages to a session that Claude Code has written. Their replies carry `model`: Claude Code drops signed
+ * thinking that another model wrote. If the session doesn't end with a reply then, it has to be resumed at its last entry.
+ * Otherwise Claude Code takes the turn for an interrupted one and puts a reply of its own before the next message.
+ */
+export function appendToSession(sessionId: string, cwd: string, model: string | undefined, importMessages: (session: Session) => void): Appended {
+	const { messages, records, projectPath, jsonlPath } = openSession({ sessionId, projectPath: cwd, claudeDir: process.env.CLAUDE_CONFIG_DIR });
+	// openSession() takes no model. The first message has the other fields that new entries repeat, such as `version`.
+	const session = new Session({ ...messages[0], sessionId, projectPath, jsonlPath, model, records: [...records], fileExists: true });
+	importMessages(session);
 	session.save();
-	return { sessionId: targetId, cleanBytes: sessionFileBytes(targetId, cwd), keptRecords, totalRecords: session.records.length, convertedMessages: tail.length };
+	// Only links of the conversation have a parent, unlike a copy's title.
+	const last = session.records.filter((record) => "parentUuid" in record).at(-1);
+	return {
+		keptRecords: records.length, totalRecords: session.records.length,
+		resumeAt: last?.type === "assistant" ? undefined : last?.uuid as string | undefined,
+	};
 }

@@ -40,6 +40,7 @@
 		"test": "node --import tsx --test tests/unit-*.mjs",
 		"test:unit": "node --import tsx --test tests/unit-*.mjs",
 		"test:contract": "node tests/run-contract.mjs",
+		"test:e2e": "node --test tests/e2e-orchestrate.mjs",
 		"test:live": "bun tests/live-oneshot.ts && bun tests/live-askclaude.ts",
 		"typecheck": "tsc --noEmit"
 	},

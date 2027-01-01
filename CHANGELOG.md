@@ -6,6 +6,33 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- README section on OMP's `orchestrate` keyword: how to use it, how to keep its subagents on the bridge, and what a run costs you.
+- OMP keeps the prompt cache alive while a tool call or a reply takes longer than the cache lasts, for the main conversation and for every subagent, as it does on its built-in Anthropic provider. The bridge refreshed only the main conversation, and only between turns, so everyone else who waited for more than five minutes wrote their whole conversation to the cache again.
+
+### Changed
+- A cache refresh sends exactly the last request again and asks for one token of reply. OMP now adds refreshes to the session's cost. If Anthropic refuses one, the bridge tells you, and the session sends no more.
+- Claude Code no longer adds notes of its own to OMP conversations: task list nudges, changed files, and a reminder to keep you updated that contradicts OMP's `orchestrate` instructions. Set `CLAUDE_CODE_DISABLE_ATTACHMENTS=0` to keep them. They stay in AskClaude and with `provider.strictMcpConfig: false`.
+- The README's terms section quotes Anthropic's pages exactly, adds the one on third-party tools, and marks the project's own cautions as such.
+
+### Fixed
+- Claude reads OMP's tool descriptions in full. Claude Code cut them at 4,096 characters, so Claude could miss some of the agents that the `task` tool lists.
+- Give subagents the instructions OMP wrote for them: their role, the shared context, how to reach other agents and how to finish.
+- Stop presenting a subagent's result or question as your message when it arrives while Claude is working.
+- Keep the main conversation running when a subagent works in isolation, and keep every subagent's conversation when more than eight run at once.
+- When Anthropic won't serve a request from your plan because it comes from a third-party app, stop and show its message with what you can do, instead of suggesting a retry after the reset.
+- Don't cut off a tool call that runs longer than two minutes, such as a `wait` for subagents, when `CLAUDE_AUTO_BACKGROUND_TASKS` is on.
+- When the connection drops or the API reports an error in the middle of a reply, retry, continue or stop as OMP does on its built-in providers, in subagents too. Before, a half-written command could run, a report could start with a cut-off copy of its first lines, an agent whose reply broke off after a complete tool call waited forever, and a subagent gave up for good after three lost connections in a row.
+- Don't keep sending the old conversation to Claude in the background after a reply that reached the output limit, or when OMP compacts in the middle of a turn. Nothing used the answers, but the requests counted toward your limits.
+- Run each tool call once and give it its own result, also when Claude uses OMP's short tool name, as the `orchestrate` instructions do, or a name that doesn't exist. OMP ran calls that Claude Code had refused, and other calls in the same reply could get their results.
+- Give Claude long tool output as OMP sends it. Claude Code cut a failed command's output at 10,000 characters and replaced other results over 50,000 with a short preview.
+- Don't let a low `MCP_TOOL_TIMEOUT` of your own cut off OMP's tools. After the first cut, no tool worked for the rest of the turn.
+- Read the conversation from the prompt cache when OMP asks Claude something on the side: `/btw`, how far each subagent is, a guess at your next message, a recap or a title. Before, each of these questions wrote the whole conversation to the cache again, at many times the cost.
+- Let Claude see in a side question which tool calls are still running, as on OMP's built-in providers.
+- After you press Esc or a turn fails, read the conversation from the prompt cache with your next message, and keep Claude's earlier thinking. Before, a conversation that was stopped in its first turn was written to the cache again as a whole, without that thinking.
+- Keep the conversation in the prompt cache between turns after you press Esc in the middle of a reply, too.
+- When a full disk cuts off the bridge's copy of a conversation, write it anew with your next message. Before, Claude could miss part of the conversation from then on.
+
 ## [1.2.0] - 2026-12-23
 
 ### Changed

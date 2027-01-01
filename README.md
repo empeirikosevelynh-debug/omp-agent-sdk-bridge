@@ -67,8 +67,12 @@ From a local checkout:
 
 ```bash
 git clone https://github.com/felixtremblay/omp-agent-sdk-bridge.git
-omp plugin install ./omp-agent-sdk-bridge
+cd omp-agent-sdk-bridge
+bun install
+omp plugin install .
 ```
+
+OMP only links a local folder and doesn't install its packages, so `bun install` (or `npm install`) is needed first.
 
 Then:
 
@@ -76,6 +80,10 @@ Then:
 2. In OMP, pick `claude-bridge/claude-opus-5-6` or `claude-bridge/claude-sonnet-5-6` with `/model` and assign it to the `default` role, so that OMP saves it and its subagents use the bridge too.
 
 To try it without installing: `omp -e /path/to/omp-agent-sdk-bridge/src/index.ts --model claude-bridge/claude-sonnet-5-6`. With `--model` alone, some [subagents may use another provider](#keep-subagents-on-the-bridge).
+
+### If OMP can't find a package
+
+If OMP starts with `Failed to load extension … Cannot find package '@anthropic-ai/claude-agent-sdk'`, the bridge is there but its packages are not. Close every OMP window, run `omp plugin uninstall omp-agent-sdk-bridge`, and install it again with the same command as before. For a local checkout, run `bun install` in its folder instead.
 
 ## Models and context windows
 
